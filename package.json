@@ -1,0 +1,81 @@
+{
+  "name": "@chr33s/ssh",
+  "version": "0.1.0",
+  "description": "Client-only SSH-2 for Cloudflare Workers. WebCrypto and cloudflare:sockets.",
+  "keywords": [
+    "cloudflare-workers",
+    "sftp",
+    "ssh",
+    "ssh2",
+    "webcrypto",
+    "workerd"
+  ],
+  "homepage": "https://github.com/chr33s/ssh#readme",
+  "bugs": {
+    "url": "https://github.com/chr33s/ssh/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chr33s/ssh.git"
+  },
+  "files": [
+    "dist",
+    "shims"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "imports": {
+    "#cf-sockets": {
+      "workerd": "./shims/cf-sockets-workerd.js",
+      "default": "./shims/cf-sockets-fallback.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cloudflare": {
+      "types": "./dist/cloudflare.d.ts",
+      "default": "./dist/cloudflare.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "check": "oxfmt --check && oxlint && npm run typecheck",
+    "fix": "oxfmt && oxlint --fix --fix-suggestions",
+    "prepublishOnly": "npm run build && npm run check && npm test",
+    "test": "node --experimental-strip-types --test test/wire.test.ts test/property.test.ts test/ssh2-interop.test.ts test/workerd.test.ts",
+    "test:workerd": "node --experimental-strip-types --test test/workerd.test.ts",
+    "test:e2e": "node --experimental-strip-types --test test/e2e-openssh.test.ts",
+    "test:e2e:docker": "colima status >/dev/null 2>&1 || colima start; DOCKER_HOST=\"unix://${HOME}/.colima/default/docker.sock\" docker build -t ssh-e2e . && DOCKER_HOST=\"unix://${HOME}/.colima/default/docker.sock\" docker run --rm ssh-e2e",
+    "typecheck": "tsc --noEmit && tsc -p test/tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/oxlint-config": "0.2.0",
+    "@types/node": "24.19.4",
+    "@types/ssh2": "1.15.6",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "oxlint-tsgolint": "7.0.2009",
+    "ssh2": "1.17.0",
+    "tsrs": "^7.1.0-rc.2",
+    "typescript": "7.0.2",
+    "wrangler": "4.172.1"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "allowScripts": {
+    "cpu-features@0.0.10": true,
+    "ssh2@1.17.0": true
+  }
+}

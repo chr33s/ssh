@@ -1,0 +1,241 @@
+import { asBufferSource, equalBytes, Reader, utf8, Writer, zeroBytes } from "./bytes.ts";
+import { SshError } from "./errors.ts";
+
+/** RFC 8410 PKCS8 prefix for a 32-byte Ed25519 seed. */
+const ED25519_PKCS8_PREFIX = Uint8Array.from([
+  0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+]);
+
+const OPENSSH_KEY_MAGIC = utf8("openssh-key-v1\0");
+
+/**
+ * Imported Ed25519 identity. `CryptoKey` is not bound to a single request I/O context
+ * on Cloudflare Workers, so callers can lazily parse once and cache the `Identity`
+ * across requests in the isolate (especially important for passphrase-encrypted keys).
+ */
+export type Identity = {
+  privateKey: CryptoKey;
+  publicRaw: Uint8Array<ArrayBuffer>;
+  publicBlob: Uint8Array<ArrayBuffer>;
+};
+
+export type HostKeyInfo = {
+  algo: string;
+  blob: Uint8Array;
+  fingerprint: string;
+};
+
+export type ParseKeyOptions = {
+  /** Cap for bcrypt_pbkdf rounds when unwrapping encrypted keys (default 128, max 1024). */
+  maxBcryptRounds?: number;
+};
+
+export async function generateEd25519(): Promise<Identity> {
+  const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  if (!("privateKey" in pair)) {
+    throw new SshError("ssh: ed25519 keygen failed");
+  }
+  const publicRaw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  return {
+    privateKey: pair.privateKey,
+    publicRaw,
+    publicBlob: ed25519PublicBlob(publicRaw),
+  };
+}
+
+export function ed25519PublicBlob(publicRaw: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (publicRaw.length !== 32) {
+    throw new SshError("ssh: ed25519 public key must be 32 bytes");
+  }
+  return new Writer(51).str("ssh-ed25519").str(publicRaw).bytes();
+}
+
+export function parseEd25519PublicBlob(blob: Uint8Array): Uint8Array<ArrayBuffer> {
+  const r = new Reader(blob);
+  const type = r.text();
+  if (type !== "ssh-ed25519") {
+    throw new SshError(`ssh: host key not wired: ${type}`);
+  }
+  const raw = r.str();
+  if (raw.length !== 32 || r.remaining() !== 0) {
+    throw new SshError("ssh: bad ed25519 public key");
+  }
+  return raw;
+}
+
+export async function importEd25519Seed(seed: Uint8Array): Promise<CryptoKey> {
+  if (seed.length !== 32) {
+    throw new SshError("ssh: ed25519 seed must be 32 bytes");
+  }
+  const pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.length + 32);
+  pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+  pkcs8.set(seed, ED25519_PKCS8_PREFIX.length);
+  try {
+    return await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  } finally {
+    pkcs8.fill(0);
+  }
+}
+
+export async function identityFromSeed(seed: Uint8Array, publicRaw: Uint8Array): Promise<Identity> {
+  const pubCopy = new Uint8Array(publicRaw.length);
+  pubCopy.set(publicRaw);
+  return {
+    privateKey: await importEd25519Seed(seed),
+    publicRaw: pubCopy,
+    publicBlob: ed25519PublicBlob(pubCopy),
+  };
+}
+
+async function importEd25519Public(raw: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", asBufferSource(raw), { name: "Ed25519" }, true, ["verify"]);
+}
+
+export async function signEd25519(
+  key: CryptoKey,
+  data: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const sig = new Uint8Array(
+    await crypto.subtle.sign({ name: "Ed25519" }, key, asBufferSource(data)),
+  );
+  return new Writer(83).str("ssh-ed25519").str(sig).bytes();
+}
+
+export async function verifyEd25519(
+  publicRaw: Uint8Array,
+  signatureBlob: Uint8Array,
+  data: Uint8Array,
+): Promise<boolean> {
+  const r = new Reader(signatureBlob);
+  if (r.text() !== "ssh-ed25519") {
+    return false;
+  }
+  const sig = r.strView();
+  if (sig.length !== 64 || r.remaining() !== 0) {
+    return false;
+  }
+  const key = await importEd25519Public(publicRaw);
+  return crypto.subtle.verify({ name: "Ed25519" }, key, asBufferSource(sig), asBufferSource(data));
+}
+
+export async function fingerprint(blob: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", asBufferSource(blob)));
+  let bin = "";
+  for (const b of digest) {
+    bin += String.fromCharCode(b);
+  }
+  return `SHA256:${btoa(bin).replace(/=+$/, "")}`;
+}
+
+/**
+ * openssh-key-v1 ed25519.
+ * `none` is clear. `aes128-ctr` / `aes256-ctr` with kdf `bcrypt` is unwrapped
+ * with a lazy-loaded bcrypt_pbkdf so unencrypted keys and password auth pay no
+ * cold-start cost.
+ *
+ * Workers note: prefer unencrypted Ed25519 keys stored in Workers Secrets, or
+ * lazily parse encrypted PEM keys once and cache the returned `Identity` inside
+ * the isolate to avoid repeating bcrypt CPU cost on every request.
+ */
+export async function parseOpenSshPrivate(
+  pem: string,
+  passphrase?: string,
+  options?: ParseKeyOptions,
+): Promise<Identity> {
+  const body = pem.replaceAll(/-----[^-]+-----/g, "").replaceAll(/\s+/g, "");
+  let decoded: string;
+  try {
+    decoded = atob(body);
+  } catch {
+    throw new SshError("ssh: invalid base64 in OpenSSH key");
+  }
+  const bin = Uint8Array.from(decoded, (c) => c.charCodeAt(0));
+  let secret: Uint8Array = new Uint8Array(0);
+  let priv: Uint8Array = new Uint8Array(0);
+  try {
+    if (
+      bin.length < OPENSSH_KEY_MAGIC.length ||
+      !equalBytes(bin.subarray(0, OPENSSH_KEY_MAGIC.length), OPENSSH_KEY_MAGIC)
+    ) {
+      throw new SshError("ssh: not an openssh-key-v1 key");
+    }
+    const r = new Reader(bin.subarray(OPENSSH_KEY_MAGIC.length));
+    const cipher = r.text();
+    const kdf = r.text();
+    const kdfOpts = r.strView();
+    if (r.u32() !== 1) {
+      throw new SshError("ssh: expected a single key");
+    }
+    const outerPublic = r.strView();
+    secret = r.strView();
+    if (cipher !== "none" || kdf !== "none") {
+      if (!passphrase) {
+        throw new SshError("ssh: encrypted OpenSSH key needs a passphrase");
+      }
+      if (kdf !== "bcrypt") {
+        throw new SshError(`ssh: kdf not wired: ${kdf}`);
+      }
+      const keyLen = cipher === "aes256-ctr" ? 32 : cipher === "aes128-ctr" ? 16 : 0;
+      if (keyLen === 0) {
+        throw new SshError(`ssh: private key cipher not wired: ${cipher}`);
+      }
+      const optsReader = new Reader(kdfOpts);
+      const salt = optsReader.strView();
+      const rounds = optsReader.u32();
+      const { bcryptPbkdf } = await import("./bcrypt.ts");
+      const passBytes = utf8(passphrase);
+      let material: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+      try {
+        material = await bcryptPbkdf(passBytes, salt, rounds, keyLen + 16, {
+          maxRounds: options?.maxBcryptRounds,
+        });
+        const cryptoKey = await crypto.subtle.importKey(
+          "raw",
+          material.subarray(0, keyLen),
+          { name: "AES-CTR" },
+          false,
+          ["decrypt"],
+        );
+        secret = new Uint8Array(
+          await crypto.subtle.decrypt(
+            { name: "AES-CTR", counter: material.subarray(keyLen), length: 128 },
+            cryptoKey,
+            asBufferSource(secret),
+          ),
+        );
+      } finally {
+        zeroBytes(passBytes, material);
+      }
+    }
+    const parsed = new Reader(secret);
+    const checkA = parsed.u32();
+    const checkB = parsed.u32();
+    if (checkA !== checkB) {
+      throw new SshError("ssh: bad openssh checkint");
+    }
+    const type = parsed.text();
+    if (type !== "ssh-ed25519") {
+      throw new SshError(`ssh: private key not wired: ${type}`);
+    }
+    const publicRaw = parsed.str();
+    priv = parsed.strView();
+    if (publicRaw.length !== 32 || priv.length !== 64) {
+      throw new SshError("ssh: bad ed25519 private key");
+    }
+    if (
+      !equalBytes(priv.subarray(32), publicRaw) ||
+      !equalBytes(outerPublic, ed25519PublicBlob(publicRaw))
+    ) {
+      throw new SshError("ssh: ed25519 public key mismatch");
+    }
+    parsed.strView();
+    for (let i = 1; parsed.remaining() > 0; i++) {
+      if (parsed.u8() !== (i & 0xff)) {
+        throw new SshError("ssh: bad openssh padding");
+      }
+    }
+    return await identityFromSeed(priv.subarray(0, 32), publicRaw);
+  } finally {
+    zeroBytes(bin, secret, priv);
+  }
+}
