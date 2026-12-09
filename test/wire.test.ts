@@ -2205,7 +2205,7 @@ void test("createShellBridge resets automatically when socket closes, and create
   await tight.server.close();
 });
 
-void test("package entrypoints separate testing helpers, respect bcrypt maxRounds, and statically export cloudflare:sockets", async () => {
+void test("package entrypoints separate testing helpers, respect bcrypt maxRounds, and load cloudflare:sockets on first dial", async () => {
   const prod = await import("../src/index.ts");
   assert.equal("serveOnce" in prod, false);
   assert.equal("createSocketPair" in prod, false);
@@ -2228,11 +2228,16 @@ void test("package entrypoints separate testing helpers, respect bcrypt maxRound
     /rounds out of range/,
   );
 
-  // Verify the workerd shim uses a static ESM export from cloudflare:sockets and keys.ts lazy-loads bcrypt.
+  // socket.ts dynamically imports cloudflare:sockets (no static import or export condition), and keys.ts lazy-loads bcrypt.
   const { readFileSync } = await import("node:fs");
   const { join } = await import("node:path");
-  const shim = readFileSync(join(import.meta.dirname, "../shims/cf-sockets-workerd.js"), "utf8");
-  assert.match(shim, /from\s+"cloudflare:sockets"/);
+  const socketSrc = readFileSync(join(import.meta.dirname, "../src/socket.ts"), "utf8");
+  assert.equal(/^import (?!type ).*cloudflare:sockets/m.test(socketSrc), false);
+  assert.match(socketSrc, /import\("cloudflare:sockets"\)/);
+  await assert.rejects(
+    () => prod.openTcp("example.com"),
+    /cloudflare:sockets connect is unavailable/,
+  );
   const keysSrc = readFileSync(join(import.meta.dirname, "../src/keys.ts"), "utf8");
   assert.equal(/^import .*bcrypt/m.test(keysSrc), false);
   assert.match(keysSrc, /await import\("\.\/bcrypt\.ts"\)/);

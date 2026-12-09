@@ -1,6 +1,6 @@
 {
   "name": "@chr33s/ssh",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Client-only SSH-2 for Cloudflare Workers. WebCrypto and cloudflare:sockets.",
   "keywords": [
     "cloudflare-workers",
@@ -20,17 +20,10 @@
     "url": "git+https://github.com/chr33s/ssh.git"
   },
   "files": [
-    "dist",
-    "shims"
+    "dist"
   ],
   "type": "module",
   "sideEffects": false,
-  "imports": {
-    "#cf-sockets": {
-      "workerd": "./shims/cf-sockets-workerd.js",
-      "default": "./shims/cf-sockets-fallback.js"
-    }
-  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

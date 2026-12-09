@@ -1,4 +1,4 @@
-import { connect as cfConnect } from "#cf-sockets";
+import type { connect } from "cloudflare:sockets";
 import { combineSignal, raceAbort } from "./bytes.ts";
 import { SshError } from "./errors.ts";
 
@@ -15,9 +15,29 @@ export type OpenTcpOptions = {
   timeoutMs?: number;
 };
 
+type CfConnect = typeof connect;
+
 /**
- * Dial from a Cloudflare Worker using `cloudflare:sockets` (resolved statically
- * via the `"workerd"` condition in `package.json` `#cf-sockets`).
+ * `cloudflare:sockets` `connect`, or null outside workerd. Loaded on first dial with a
+ * dynamic import, so no export condition or bundler setting is needed: bundlers leave
+ * `cloudflare:*` external and Node only fails when a dial is attempted.
+ */
+let cfConnect: CfConnect | null | undefined;
+async function loadConnect(): Promise<CfConnect | null> {
+  if (cfConnect !== undefined) {
+    return cfConnect;
+  }
+  try {
+    const mod = await import("cloudflare:sockets");
+    cfConnect = typeof mod.connect === "function" ? mod.connect : null;
+  } catch {
+    cfConnect = null;
+  }
+  return cfConnect;
+}
+
+/**
+ * Dial from a Cloudflare Worker using `cloudflare:sockets`.
  * Sockets cannot be created in global scope, cannot dial private IPs,
  * localhost, or Cloudflare ranges, and cannot listen.
  */
@@ -29,7 +49,8 @@ export async function openTcp(
   if (!hostname) {
     throw new SshError("ssh: hostname required");
   }
-  if (typeof cfConnect !== "function") {
+  const connect = await loadConnect();
+  if (typeof connect !== "function") {
     throw new SshError("ssh: cloudflare:sockets connect is unavailable");
   }
   const signal = combineSignal(opts?.signal, opts?.timeoutMs);
@@ -40,7 +61,7 @@ export async function openTcp(
         : "ssh: aborted",
     );
   }
-  const socket = cfConnect({ hostname, port }, { secureTransport: "off", allowHalfOpen: true });
+  const socket = connect({ hostname, port }, { secureTransport: "off", allowHalfOpen: true });
   // Prevent unhandled promise rejections in workerd when a TCP socket resets or fails.
   void socket.closed.catch(() => undefined);
   try {

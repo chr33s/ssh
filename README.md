@@ -2,7 +2,7 @@
 
 A client-only SSH-2 implementation for Cloudflare Workers. It speaks the protocol. It does not wrap [mscdex/ssh2](https://github.com/mscdex/ssh2).
 
-The dial is [`cloudflare:sockets`](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/) (resolved statically via the `"workerd"` condition in `package.json` `#cf-sockets`). The cryptography is [Workers Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/). There is no listening socket, no `EventEmitter`, and no Node stream.
+The dial is [`cloudflare:sockets`](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/) (imported on first dial, so it needs no export condition or bundler setting; bundlers leave `cloudflare:*` external). The cryptography is [Workers Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/). There is no listening socket, no `EventEmitter`, and no Node stream.
 
 ## What it speaks
 
@@ -73,7 +73,7 @@ npm run test:e2e:docker
 npm publish
 ```
 
-`prepublishOnly` runs `npm run build` (`tsc -p tsconfig.build.json` → `dist/`), `npm run check`, and `npm test`. Only `dist/`, `shims/`, `README.md`, and `LICENSE` are published.
+`prepublishOnly` runs `npm run build` (`tsc -p tsconfig.build.json` → `dist/`), `npm run check`, and `npm test`. Only `dist/`, `README.md`, and `LICENSE` are published.
 
 `npm run test:e2e:docker` builds `Dockerfile` (Alpine + real OpenSSH `sshd` and `sftp-server`) and runs `test/e2e-openssh.test.ts` against it.
 
