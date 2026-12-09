@@ -6,11 +6,12 @@ The dial is [`cloudflare:sockets`](https://developers.cloudflare.com/workers/run
 
 ## What it speaks
 
-- RFC 4253 framing (with pipelined `ident` + `KEXINIT`), curve25519-sha256, ssh-ed25519, strict kex
+- RFC 4253 framing (with pipelined `ident` + `KEXINIT`), curve25519-sha256, strict kex
+- Host keys: `ssh-ed25519`, then `rsa-sha2-512` and `rsa-sha2-256` (RSA keys of 2048 bits or more; `ssh-rsa` SHA-1 signatures are refused)
 - `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com` (preferred)
-- `aes128-ctr` and `aes256-ctr` with `hmac-sha2-256-etm@openssh.com`, only when strict kex was negotiated
+- `aes128-ctr` and `aes256-ctr` with `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256` or `hmac-sha2-512` (EtM preferred), only when strict kex was negotiated
 - Password and public-key auth
-- Multiplexed channels (`maxChannels`, default 16): streaming `exec`, `pty-req` + `shell` (with `resize()`), pipelined SFTP get/put, and `direct-tcpip` (`SshSocket`-compatible for ProxyJump chaining)
+- Multiplexed channels (`maxChannels`, default 16): streaming `exec`, `pty-req` + `shell` (with `resize()`), pipelined SFTP get/put, SFTP directory listing (`list`, with size, mode, owner and times), and `direct-tcpip` (`SshSocket`-compatible for ProxyJump chaining)
 - `AbortSignal` / `timeoutMs` on connect, channel open, exec, SFTP, and close; `maxOutputBytes` guard on buffered `exec` / `execCommand`
 - Rekey after 1 GiB (bounded held packets and bytes). The first exchange hash stays the session id. Sequence numbers reset only on the first NEWKEYS
 - OpenSSH private keys, including `aes128-ctr` / `aes256-ctr` with lazy-loaded `bcrypt-pbkdf`
@@ -19,7 +20,7 @@ The dial is [`cloudflare:sockets`](https://developers.cloudflare.com/workers/run
 
 ## What it refuses
 
-ChaCha20-Poly1305 in the OpenSSH packet-length construction, umac, CBC, group14, and P-256. Workers Web Crypto has AES-GCM, AES-CTR, AES-CBC, HMAC, ECDH, and ECDSA, and it does not have ChaCha20, Poly1305, UMAC, or finite-field Diffie-Hellman. OpenSSH 9.x still overlaps this client on curve25519, ssh-ed25519, and aes128-gcm, so those gaps are not required to connect.
+ChaCha20-Poly1305 in the OpenSSH packet-length construction, umac, CBC, group14, P-256 key exchange, and ECDSA host keys. Workers Web Crypto has AES-GCM, AES-CTR, AES-CBC, HMAC, ECDH, and ECDSA, and it does not have ChaCha20, Poly1305, UMAC, or finite-field Diffie-Hellman. OpenSSH 9.x still overlaps this client on curve25519, ssh-ed25519, and aes128-gcm, so those gaps are not required to connect.
 
 CBC is present in Web Crypto and still refused. The length-hiding construction and the padding oracle are not worth a pure-JS fallback when AES-GCM is already offered.
 
@@ -53,7 +54,7 @@ const result = await execCommand({
 
 `Client.connect` takes any `SshSocket` (`readable`, `writable`, `closed`, `close`). `openTcp` is the Workers dial. `createSocketPair` (from `@chr33s/ssh/testing`) is the in-memory pair with write backpressure used by tests.
 
-`exec` buffers (pass `maxOutputBytes` to protect shared 128 MiB isolates); `execCommand` decodes UTF-8 incrementally while streaming. `execStream` and `shell` return `{ stdout, stderr, stdin, code, close }` (plus `resize()` on `shell`). Backpressure is coupled directly to `ReadableStream.pull()`: the SSH receive window (64 KiB default) is refilled only as the consumer pulls bytes, while the transport reader keeps processing control frames, keepalives, rekeys, and `stdin` window adjustments. `directTcp` returns an `SshSocket` (`{ readable, writable, closed, close }`) that can be passed directly into another `Client.connect()`. `SftpClient` opens a 256 KiB channel window, uses slow-start pipelining up to 8 × ~32 KiB chunks on `get`, and coalesces small chunks up to ~32 KiB on `put`.
+`exec` buffers (pass `maxOutputBytes` to protect shared 128 MiB isolates); `execCommand` decodes UTF-8 incrementally while streaming. `execStream` and `shell` return `{ stdout, stderr, stdin, code, close }` (plus `resize()` on `shell`). Backpressure is coupled directly to `ReadableStream.pull()`: the SSH receive window (64 KiB default) is refilled only as the consumer pulls bytes, while the transport reader keeps processing control frames, keepalives, rekeys, and `stdin` window adjustments. `directTcp` returns an `SshSocket` (`{ readable, writable, closed, close }`) that can be passed directly into another `Client.connect()`. `SftpClient` opens a 256 KiB channel window, uses slow-start pipelining up to 8 × ~32 KiB chunks on `get`, and coalesces small chunks up to ~32 KiB on `put`. `list(path)` reads a directory with OPENDIR/READDIR and returns every entry (`.` and `..` included) as `{ filename, longname, attrs }`.
 
 ## Test
 

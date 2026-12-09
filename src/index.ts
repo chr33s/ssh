@@ -26,7 +26,15 @@ export {
 } from "./recipes.ts";
 export type { DialOptions, ExecCommandOptions, ExecCommandResult, ShellBridge } from "./recipes.ts";
 export { SFTP_CHUNK, SFTP_PIPELINE, SftpClient } from "./sftp.ts";
-export type { SftpGetOptions, SftpPutOptions, SftpStats, SftpWire } from "./sftp.ts";
+export type {
+  SftpAttrs,
+  SftpEntry,
+  SftpGetOptions,
+  SftpListOptions,
+  SftpPutOptions,
+  SftpStats,
+  SftpWire,
+} from "./sftp.ts";
 export { openTcp } from "./socket.ts";
 export type { OpenTcpOptions, SshSocket } from "./socket.ts";
 export type { TraceEvent, TraceFn } from "./trace.ts";

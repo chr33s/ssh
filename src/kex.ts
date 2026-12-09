@@ -1,7 +1,7 @@
 import { AesGcmCipher, importAesGcmKey } from "./aead.ts";
 import { asBufferSource, Writer, zeroBytes } from "./bytes.ts";
 import type { PacketCipher } from "./cipher.ts";
-import { AesCtrEtmCipher, importAesCtr, importHmacSha256 } from "./ctr.ts";
+import { AesCtrCipher, ctrMac, importAesCtr, importHmac } from "./ctr.ts";
 import { SshError } from "./errors.ts";
 
 export async function sha256(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
@@ -159,7 +159,8 @@ export async function cipherPair(
   if (keyLen === 0) {
     throw new SshError(`ssh: cipher not wired: ${cipherName}`);
   }
-  if (ctr && macName !== "hmac-sha2-256-etm@openssh.com") {
+  const mac = ctr ? ctrMac(macName) : undefined;
+  if (ctr && !mac) {
     throw new SshError(`ssh: mac not wired with aes-ctr: ${macName}`);
   }
   const ivLen = ctr ? 16 : 12;
@@ -168,21 +169,25 @@ export async function cipherPair(
     deriveKey(sharedMpint, hash, "B", sessionId, ivLen),
     deriveKey(sharedMpint, hash, "C", sessionId, keyLen),
     deriveKey(sharedMpint, hash, "D", sessionId, keyLen),
-    ctr ? deriveKey(sharedMpint, hash, "E", sessionId, 32) : Promise.resolve(new Uint8Array(0)),
-    ctr ? deriveKey(sharedMpint, hash, "F", sessionId, 32) : Promise.resolve(new Uint8Array(0)),
+    mac
+      ? deriveKey(sharedMpint, hash, "E", sessionId, mac.size)
+      : Promise.resolve(new Uint8Array(0)),
+    mac
+      ? deriveKey(sharedMpint, hash, "F", sessionId, mac.size)
+      : Promise.resolve(new Uint8Array(0)),
   ]);
   try {
     let c2s: PacketCipher;
     let s2c: PacketCipher;
-    if (ctr) {
+    if (mac) {
       const [ckC, mkC, ckS, mkS] = await Promise.all([
         importAesCtr(keyC),
-        importHmacSha256(macC),
+        importHmac(macC, mac.hash),
         importAesCtr(keyS),
-        importHmacSha256(macS),
+        importHmac(macS, mac.hash),
       ]);
-      c2s = new AesCtrEtmCipher(ckC, mkC, ivC);
-      s2c = new AesCtrEtmCipher(ckS, mkS, ivS);
+      c2s = new AesCtrCipher(ckC, mkC, ivC, mac);
+      s2c = new AesCtrCipher(ckS, mkS, ivS, mac);
     } else {
       const [ckC, ckS] = await Promise.all([importAesGcmKey(keyC), importAesGcmKey(keyS)]);
       c2s = new AesGcmCipher(ckC, ivC);

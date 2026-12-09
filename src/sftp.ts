@@ -22,8 +22,8 @@ import {
 import { SshError } from "./errors.ts";
 import { isChannelMessage, MSG } from "./messages.ts";
 
-/** One FXP body. ssh2 writes 32 KiB of file data plus the write header. */
-export const MAX_FXP = 64 * 1024;
+/** Largest FXP body accepted: OpenSSH's `SFTP_MAX_MSG_LENGTH`, which bounds a READDIR reply. */
+export const MAX_FXP = 256 * 1024;
 /**
  * Payload inside one FXP_READ/FXP_WRITE, sized so the FXP frame (even with a long
  * server handle) fits in a single 32 KiB SSH CHANNEL_DATA packet, and 8 pipelined
@@ -42,9 +42,12 @@ export const FXP = {
   CLOSE: 4,
   READ: 5,
   WRITE: 6,
+  OPENDIR: 11,
+  READDIR: 12,
   STATUS: 101,
   HANDLE: 102,
   DATA: 103,
+  NAME: 104,
 } as const;
 
 export const FX = {
@@ -53,6 +56,43 @@ export const FX = {
   NO_SUCH_FILE: 2,
   FAILURE: 4,
 } as const;
+
+/** SFTP v3 ATTRS flags (draft-ietf-secsh-filexfer-02 §5). */
+export const FILEXFER_ATTR = {
+  SIZE: 0x1,
+  UIDGID: 0x2,
+  PERMISSIONS: 0x4,
+  ACMODTIME: 0x8,
+  EXTENDED: 0x80_00_00_00,
+} as const;
+
+/** SFTP v3 file attributes; a field is absent when the server did not send it. */
+export type SftpAttrs = {
+  size?: number;
+  uid?: number;
+  gid?: number;
+  /** POSIX mode bits, file type included (`0o100000` is a regular file). */
+  permissions?: number;
+  /** Seconds since the epoch. */
+  atime?: number;
+  /** Seconds since the epoch. */
+  mtime?: number;
+};
+
+/** One directory entry of {@link SftpClient.list}. */
+export type SftpEntry = {
+  filename: string;
+  /** The `ls -l` style line the server sent; its format is not specified. */
+  longname: string;
+  attrs: SftpAttrs;
+};
+
+export type SftpListOptions = {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Maximum number of directory entries buffered before failing. */
+  maxEntries?: number;
+};
 
 export const FXF_READ = 0x1;
 export const FXF_WRITE = 0x2;
@@ -98,6 +138,7 @@ export type Fxp = {
   offset?: number;
   len?: number;
   version?: number;
+  entries?: Array<SftpEntry>;
 };
 
 export type SftpWire = {
@@ -124,7 +165,7 @@ type Slot = {
 };
 
 /**
- * One SFTP subsystem channel. Operations (`get`, `put`) are serialized per instance.
+ * One SFTP subsystem channel. Operations (`get`, `put`, `list`) are serialized per instance.
  * `get` returns a single-chunk stream with slow-start pipelining up to {@link SFTP_PIPELINE}.
  * `put` coalesces small chunks up to {@link SFTP_CHUNK} and avoids copying large input buffers.
  */
@@ -449,6 +490,57 @@ export class SftpClient {
     }
   }
 
+  /** Every entry of the directory `path`, `.` and `..` included, in the server's order. */
+  async list(path: string, opts?: SftpListOptions): Promise<Array<SftpEntry>> {
+    this.claimOp();
+    const signal = combineSignal(opts?.signal, opts?.timeoutMs);
+    try {
+      const id = this.allocId();
+      await this.sendFxp(pathPacket(FXP.OPENDIR, id, path), signal);
+      const opened = await this.recvFxpId(id, signal);
+      if (opened.type === FXP.STATUS) {
+        throw new SshError(`ssh: sftp opendir failed (${statusName(opened.code)})`);
+      }
+      if (opened.type !== FXP.HANDLE || !opened.handle) {
+        throw new SshError("ssh: sftp opendir failed");
+      }
+      const handle = opened.handle;
+      const entries: Array<SftpEntry> = [];
+      const maxEntries = opts?.maxEntries;
+      try {
+        while (true) {
+          const next = this.allocId();
+          await this.sendFxp(handlePacket(FXP.READDIR, next, handle), signal);
+          const msg = await this.recvFxpId(next, signal);
+          if (msg.type === FXP.STATUS) {
+            if (msg.code === FX.EOF) {
+              break;
+            }
+            throw new SshError(`ssh: sftp readdir failed (${statusName(msg.code)})`);
+          }
+          if (msg.type !== FXP.NAME || !msg.entries) {
+            throw new SshError("ssh: sftp readdir failed");
+          }
+          if (maxEntries !== undefined && entries.length + msg.entries.length > maxEntries) {
+            throw new SshError(`ssh: sftp list exceeded ${maxEntries} entries`);
+          }
+          for (const entry of msg.entries) {
+            entries.push(entry);
+          }
+        }
+      } catch (error) {
+        if (!signal?.aborted) {
+          await this.status(FXP.CLOSE, handle).catch(() => undefined);
+        }
+        throw error;
+      }
+      await this.status(FXP.CLOSE, handle, signal);
+      return entries;
+    } finally {
+      this.releaseOp();
+    }
+  }
+
   async close(opts?: { timeoutMs?: number }): Promise<void> {
     if (this.shut) {
       return;
@@ -509,9 +601,7 @@ export class SftpClient {
 
   private async status(type: number, handle: Uint8Array, signal?: AbortSignal): Promise<void> {
     const id = this.allocId();
-    const w = new Writer(13 + handle.length).u32(0).u8(type).u32(id).str(handle);
-    w.u32At(0, w.length - 4);
-    await this.sendFxp(w.bytes(), signal);
+    await this.sendFxp(handlePacket(type, id, handle), signal);
     const msg = await this.recvFxpId(id, signal);
     if (msg.type !== FXP.STATUS || msg.code !== FX.OK) {
       throw new SshError(`ssh: sftp close failed (${statusName(msg.code)})`);
@@ -740,6 +830,72 @@ export function statusPacket(id: number, code: number, message: string): Uint8Ar
   return w.bytes();
 }
 
+function pathPacket(type: number, id: number, path: string): Uint8Array<ArrayBuffer> {
+  const w = new Writer(16 + path.length * 3).u32(0).u8(type).u32(id).str(path);
+  w.u32At(0, w.length - 4);
+  return w.bytes();
+}
+
+function handlePacket(type: number, id: number, handle: Uint8Array): Uint8Array<ArrayBuffer> {
+  const w = new Writer(13 + handle.length).u32(0).u8(type).u32(id).str(handle);
+  w.u32At(0, w.length - 4);
+  return w.bytes();
+}
+
+/** SFTP v3 ATTRS. Extended pairs are read and dropped. */
+export function readAttrs(r: Reader): SftpAttrs {
+  const flags = r.u32();
+  const attrs: SftpAttrs = {};
+  if (flags & FILEXFER_ATTR.SIZE) {
+    attrs.size = r.u64();
+  }
+  if (flags & FILEXFER_ATTR.UIDGID) {
+    attrs.uid = r.u32();
+    attrs.gid = r.u32();
+  }
+  if (flags & FILEXFER_ATTR.PERMISSIONS) {
+    attrs.permissions = r.u32();
+  }
+  if (flags & FILEXFER_ATTR.ACMODTIME) {
+    attrs.atime = r.u32();
+    attrs.mtime = r.u32();
+  }
+  if (flags & FILEXFER_ATTR.EXTENDED) {
+    const count = r.u32();
+    for (let i = 0; i < count; i++) {
+      r.strView();
+      r.strView();
+    }
+  }
+  return attrs;
+}
+
+/** SFTP v3 ATTRS for `attrs`, writing only the fields that are set. */
+export function writeAttrs(w: Writer, attrs: SftpAttrs): Writer {
+  const { size, uid, gid, permissions, atime, mtime } = attrs;
+  const owner = uid !== undefined && gid !== undefined;
+  const times = atime !== undefined && mtime !== undefined;
+  const flags =
+    (size === undefined ? 0 : FILEXFER_ATTR.SIZE) +
+    (owner ? FILEXFER_ATTR.UIDGID : 0) +
+    (permissions === undefined ? 0 : FILEXFER_ATTR.PERMISSIONS) +
+    (times ? FILEXFER_ATTR.ACMODTIME : 0);
+  w.u32(flags);
+  if (size !== undefined) {
+    w.u64(size);
+  }
+  if (owner) {
+    w.u32(uid).u32(gid);
+  }
+  if (permissions !== undefined) {
+    w.u32(permissions);
+  }
+  if (times) {
+    w.u32(atime).u32(mtime);
+  }
+  return w;
+}
+
 function openPacket(id: number, path: string, flags: number): Uint8Array<ArrayBuffer> {
   const w = new Writer(24 + path.length * 3)
     .u32(0)
@@ -816,8 +972,23 @@ export function parseFxp(body: Uint8Array): Fxp {
     const data = r.strView();
     return { type, id, handle, offset, data };
   }
-  if (type === FXP.CLOSE) {
+  if (type === FXP.CLOSE || type === FXP.READDIR) {
     return { type, id, handle: r.str() };
+  }
+  if (type === FXP.OPENDIR) {
+    return { type, id, path: r.text() };
+  }
+  if (type === FXP.NAME) {
+    const count = r.u32();
+    // Each entry is at least 12 bytes (two empty strings and ATTRS flags).
+    if (count > r.remaining() / 12) {
+      throw new SshError("ssh: bad sftp name count");
+    }
+    const entries: Array<SftpEntry> = [];
+    for (let i = 0; i < count; i++) {
+      entries.push({ filename: r.text(), longname: r.text(), attrs: readAttrs(r) });
+    }
+    return { type, id, entries };
   }
   return { type, id };
 }

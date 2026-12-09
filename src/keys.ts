@@ -118,6 +118,103 @@ export async function verifyEd25519(
   return crypto.subtle.verify({ name: "Ed25519" }, key, asBufferSource(sig), asBufferSource(data));
 }
 
+/** Smallest RSA host key accepted, in bits. OpenSSH accepts 1024; 2048 is the NIST floor. */
+const RSA_MIN_BITS = 2048;
+
+const RSA_SIG_HASH = new Map<string, "SHA-256" | "SHA-512">([
+  ["rsa-sha2-256", "SHA-256"],
+  ["rsa-sha2-512", "SHA-512"],
+]);
+
+function base64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) {
+    bin += String.fromCharCode(b);
+  }
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+/** An unsigned SSH mpint's magnitude, leading zero bytes removed. Negative values are refused. */
+function mpintMagnitude(value: Uint8Array): Uint8Array {
+  if (value.length > 0 && (value[0] & 0x80) !== 0) {
+    throw new SshError("ssh: bad rsa public key");
+  }
+  let start = 0;
+  while (start < value.length && value[start] === 0) {
+    start++;
+  }
+  return value.subarray(start);
+}
+
+/** Bit length of a big-endian magnitude with no leading zero byte. */
+function bitLength(value: Uint8Array): number {
+  return value.length === 0 ? 0 : (value.length - 1) * 8 + (32 - Math.clz32(value[0]));
+}
+
+/**
+ * Verifies a server's KEXDH_REPLY signature over `data` (the exchange hash).
+ * `algo` is the negotiated host key algorithm: `ssh-ed25519`, `rsa-sha2-512` or `rsa-sha2-256`.
+ * The key blob must match the algorithm (`ssh-rsa` for both RSA signatures), and the
+ * signature must name the negotiated algorithm, so an `ssh-rsa` (SHA-1) signature is refused.
+ */
+export async function verifyHostSignature(
+  algo: string,
+  hostBlob: Uint8Array,
+  signatureBlob: Uint8Array,
+  data: Uint8Array,
+): Promise<boolean> {
+  if (algo === "ssh-ed25519") {
+    return verifyEd25519(parseEd25519PublicBlob(hostBlob), signatureBlob, data);
+  }
+  const hash = RSA_SIG_HASH.get(algo);
+  if (!hash) {
+    throw new SshError(`ssh: host key not wired: ${algo}`);
+  }
+  const key = new Reader(hostBlob);
+  const type = key.text();
+  if (type !== "ssh-rsa") {
+    throw new SshError(`ssh: host key type ${type} does not match ${algo}`);
+  }
+  const e = mpintMagnitude(key.strView());
+  const n = mpintMagnitude(key.strView());
+  if (
+    key.remaining() !== 0 ||
+    e.length === 0 ||
+    ((e.at(-1) ?? 0) & 1) === 0 ||
+    (e.length === 1 && e[0] < 3)
+  ) {
+    throw new SshError("ssh: bad rsa public key");
+  }
+  const bits = bitLength(n);
+  if (bits < RSA_MIN_BITS || bits > 16_384) {
+    throw new SshError(`ssh: rsa host key size not accepted: ${bits} bits`);
+  }
+  const sig = new Reader(signatureBlob);
+  if (sig.text() !== algo) {
+    return false;
+  }
+  const raw = sig.strView();
+  if (sig.remaining() !== 0 || raw.length > n.length) {
+    return false;
+  }
+  // RFC 8332 allows a signature shorter than the modulus; Web Crypto wants it left-padded.
+  const padded = new Uint8Array(n.length);
+  padded.set(raw, n.length - raw.length);
+  let publicKey: CryptoKey;
+  try {
+    publicKey = await crypto.subtle.importKey(
+      "jwk",
+      { kty: "RSA", n: base64Url(n), e: base64Url(e), ext: true },
+      { name: "RSASSA-PKCS1-v1_5", hash },
+      false,
+      ["verify"],
+    );
+  } catch {
+    throw new SshError("ssh: bad rsa public key");
+  }
+  return crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, padded, asBufferSource(data));
+}
+
 export async function fingerprint(blob: Uint8Array): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", asBufferSource(blob)));
   let bin = "";

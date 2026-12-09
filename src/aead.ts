@@ -27,6 +27,7 @@ export function incrementIv(iv: Uint8Array): void {
 
 export class AesGcmCipher implements PacketCipher {
   readonly tagLen = 16;
+  readonly headLen = 4;
   private readonly key: CryptoKey;
   private readonly iv: Uint8Array<ArrayBuffer>;
   private readonly aad = new Uint8Array(4);
@@ -76,6 +77,14 @@ export class AesGcmCipher implements PacketCipher {
     writeU32(out, 0, packetLen);
     out.set(new Uint8Array(sealed), 4);
     return out;
+  }
+
+  frameTotal(wire: Uint8Array): Promise<number> {
+    const packetLen = readU32(wire);
+    if (packetLen < 16 || packetLen > MAX_PACKET || (packetLen & 15) !== 0) {
+      return Promise.reject(new SshError("ssh: bad packet length"));
+    }
+    return Promise.resolve(4 + packetLen + this.tagLen);
   }
 
   async open(

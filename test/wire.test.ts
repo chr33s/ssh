@@ -5,10 +5,17 @@ import { bcryptPbkdf } from "../src/bcrypt.ts";
 import { ByteBuf, Reader, Writer, copyBytes, utf8 } from "../src/bytes.ts";
 import { CHANNEL_WINDOW, channelOpenDirectTcp, fxpInit } from "../src/channels.ts";
 import { Client } from "../src/client.ts";
-import { AesCtrEtmCipher, importAesCtr, importHmacSha256 } from "../src/ctr.ts";
+import { AesCtrCipher, ctrMac, importAesCtr, importHmac, importHmacSha256 } from "../src/ctr.ts";
 import { decodeClearPacket, encodeClearPacket, packetPadding } from "../src/frame.ts";
 import { deriveKey, generateX25519, x25519Shared } from "../src/kex.ts";
-import { generateEd25519, parseOpenSshPrivate, signEd25519, verifyEd25519 } from "../src/keys.ts";
+import {
+  fingerprint,
+  generateEd25519,
+  parseOpenSshPrivate,
+  signEd25519,
+  verifyEd25519,
+  verifyHostSignature,
+} from "../src/keys.ts";
 import { createSocketPair } from "../src/memory.ts";
 import { buildKexInit, MSG, parseKexInit } from "../src/messages.ts";
 import {
@@ -25,7 +32,7 @@ import {
 import { Conn } from "../src/conn.ts";
 import { serveOnce } from "../src/peer.ts";
 import { createShellBridge, execOnSocket, sftpGetOnSocket } from "../src/recipes.ts";
-import { SFTP_CHUNK, SFTP_PIPELINE, SftpClient } from "../src/sftp.ts";
+import { parseFxp, SFTP_CHUNK, SFTP_PIPELINE, SftpClient } from "../src/sftp.ts";
 import type { TraceEvent } from "../src/trace.ts";
 
 void test("mpint sets the sign bit and strips leading zeros", () => {
@@ -771,7 +778,7 @@ void test("aes-gcm negotiation succeeds without MAC overlap and rejects directio
   const neg = negotiate(
     CLIENT_DEFAULTS,
     proposalsWith(
-      { macC2S: ["hmac-sha2-512-etm@openssh.com"], macS2C: ["hmac-sha2-512-etm@openssh.com"] },
+      { macC2S: ["umac-128-etm@openssh.com"], macS2C: ["umac-128-etm@openssh.com"] },
       OPENSSH_99,
     ),
   );
@@ -908,8 +915,8 @@ void test("aes-ctr etm rejects tampered packets and x25519 rejects all-zero poin
   const key = new Uint8Array(32).fill(5);
   const mac = new Uint8Array(32).fill(6);
   const iv = new Uint8Array(16).fill(7);
-  const enc = new AesCtrEtmCipher(await importAesCtr(key), await importHmacSha256(mac), iv);
-  const dec = new AesCtrEtmCipher(await importAesCtr(key), await importHmacSha256(mac), iv);
+  const enc = new AesCtrCipher(await importAesCtr(key), await importHmacSha256(mac), iv);
+  const dec = new AesCtrCipher(await importAesCtr(key), await importHmacSha256(mac), iv);
   const wire = await enc.seal(new Uint8Array(64).fill(0x2a), 0);
   const opened = await dec.open(wire, 0);
   assert.ok(opened);
@@ -917,7 +924,7 @@ void test("aes-ctr etm rejects tampered packets and x25519 rejects all-zero poin
 
   const tampered = wire.slice();
   tampered[10] ^= 0xff;
-  const fresh = new AesCtrEtmCipher(await importAesCtr(key), await importHmacSha256(mac), iv);
+  const fresh = new AesCtrCipher(await importAesCtr(key), await importHmacSha256(mac), iv);
   await assert.rejects(() => fresh.open(tampered, 0), /mac failed/);
 
   const eph = await generateX25519();
@@ -2315,4 +2322,240 @@ void test("rekey enforces maxRekeyHeldBytes and Response streams pull-driven exe
   await assert.rejects(ssh2.exec("flood"), /too many queued bytes during rekey/);
   await ssh2.close();
   await peer;
+});
+
+/** An offer like CIPO's SFTP server: RSA host key only, aes-ctr only, plain hmac-sha2, strict kex. */
+const RSA_CTR_SERVER = proposalsWith(
+  {
+    hostKey: ["rsa-sha2-512", "rsa-sha2-256"],
+    cipherC2S: ["aes128-ctr", "aes192-ctr", "aes256-ctr"],
+    cipherS2C: ["aes128-ctr", "aes192-ctr", "aes256-ctr"],
+    macC2S: ["hmac-sha2-256", "hmac-sha2-512"],
+    macS2C: ["hmac-sha2-256", "hmac-sha2-512"],
+  },
+  OPENSSH_99,
+);
+
+void test("negotiation reaches an RSA-only, aes-ctr, plain hmac-sha2 server", () => {
+  const neg = negotiate(CLIENT_DEFAULTS, RSA_CTR_SERVER);
+  assert.equal(neg.hostKey, "rsa-sha2-512");
+  assert.equal(neg.cipherC2S, "aes128-ctr");
+  assert.equal(neg.macC2S, "hmac-sha2-256");
+  assert.equal(neg.strictKex, true);
+  assert.doesNotThrow(() => assertWired(neg));
+  const loose = negotiate(proposalsWith({ kex: ["curve25519-sha256"] }), RSA_CTR_SERVER);
+  assert.throws(() => assertWired(loose), /strict kex/);
+  const etm = negotiate(
+    CLIENT_DEFAULTS,
+    proposalsWith({ cipherC2S: ["aes128-ctr"], cipherS2C: ["aes128-ctr"] }, OPENSSH_99),
+  );
+  assert.equal(etm.macC2S, "hmac-sha2-256-etm@openssh.com");
+});
+
+void test("aes-ctr round-trips and rejects tampering under every wired MAC", async () => {
+  const iv = new Uint8Array(16).fill(7);
+  for (const name of [
+    "hmac-sha2-256-etm@openssh.com",
+    "hmac-sha2-512-etm@openssh.com",
+    "hmac-sha2-256",
+    "hmac-sha2-512",
+  ]) {
+    const spec = ctrMac(name);
+    assert.ok(spec, name);
+    const make = async () =>
+      new AesCtrCipher(
+        await importAesCtr(new Uint8Array(16).fill(5)),
+        await importHmac(new Uint8Array(spec.size).fill(6), spec.hash),
+        iv,
+        spec,
+      );
+    const enc = await make();
+    const dec = await make();
+    // Several packets of varied length keep both counters in step.
+    for (const [seq, len] of [0, 1, 15, 16, 17, 4000].entries()) {
+      const payload = new Uint8Array(len).map((_, i) => (i * 31 + seq) & 0xff);
+      const wire = await enc.seal(payload, seq);
+      assert.equal(await dec.open(wire.subarray(0, dec.headLen - 1), seq), null, name);
+      assert.equal(await dec.frameTotal(wire), wire.length, name);
+      assert.equal(await dec.open(wire.subarray(0, wire.length - 1), seq), null, name);
+      const opened = await dec.open(wire, seq);
+      assert.deepEqual(opened?.payload, payload, name);
+      assert.equal(opened?.total, wire.length, name);
+    }
+    const wire = await enc.seal(new Uint8Array(64).fill(0x2a), 9);
+    const tampered = wire.slice();
+    tampered[20] ^= 0xff;
+    await assert.rejects(() => dec.open(tampered, 9), /mac failed/, name);
+    await assert.rejects(() => dec.open(wire, 10), /mac failed/, name);
+    // Tampering in the first block (after caching the original head) must also fail.
+    const headTampered = wire.slice();
+    headTampered[8] ^= 0xff;
+    await assert.rejects(() => dec.open(headTampered, 9), /mac failed/, name);
+  }
+});
+
+function fromBase64Url(value: string | undefined): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(atob((value ?? "").replaceAll("-", "+").replaceAll("_", "/")), (c) =>
+    c.charCodeAt(0),
+  );
+}
+
+async function rsaHost(bits: number, hash: "SHA-256" | "SHA-512") {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: bits,
+      publicExponent: Uint8Array.of(1, 0, 1),
+      hash,
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey);
+  const blob = new Writer()
+    .str("ssh-rsa")
+    .mpint(fromBase64Url(jwk.e))
+    .mpint(fromBase64Url(jwk.n))
+    .bytes();
+  const sign = async (algo: string, data: Uint8Array<ArrayBuffer>) =>
+    new Writer()
+      .str(algo)
+      .str(new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, data)))
+      .bytes();
+  return { blob, sign };
+}
+
+void test("rsa-sha2 host signatures verify and refuse SHA-1, mismatched names and small keys", async () => {
+  const data = utf8("exchange hash");
+  const h512 = await rsaHost(2048, "SHA-512");
+  assert.equal(
+    await verifyHostSignature(
+      "rsa-sha2-512",
+      h512.blob,
+      await h512.sign("rsa-sha2-512", data),
+      data,
+    ),
+    true,
+  );
+  assert.equal(
+    await verifyHostSignature(
+      "rsa-sha2-512",
+      h512.blob,
+      await h512.sign("rsa-sha2-512", data),
+      utf8("other"),
+    ),
+    false,
+  );
+  // The signature names a different algorithm than the one negotiated.
+  assert.equal(
+    await verifyHostSignature(
+      "rsa-sha2-512",
+      h512.blob,
+      await h512.sign("rsa-sha2-256", data),
+      data,
+    ),
+    false,
+  );
+  assert.equal(
+    await verifyHostSignature("rsa-sha2-512", h512.blob, await h512.sign("ssh-rsa", data), data),
+    false,
+  );
+  await assert.rejects(
+    verifyHostSignature("ssh-rsa", h512.blob, new Uint8Array(0), data),
+    /not wired/,
+  );
+
+  const h256 = await rsaHost(2048, "SHA-256");
+  assert.equal(
+    await verifyHostSignature(
+      "rsa-sha2-256",
+      h256.blob,
+      await h256.sign("rsa-sha2-256", data),
+      data,
+    ),
+    true,
+  );
+
+  const small = await rsaHost(1024, "SHA-512");
+  await assert.rejects(
+    verifyHostSignature("rsa-sha2-512", small.blob, await small.sign("rsa-sha2-512", data), data),
+    /1024 bits/,
+  );
+
+  const badExp = new Writer()
+    .str("ssh-rsa")
+    .mpint(Uint8Array.of(1))
+    .mpint(new Uint8Array(256).fill(0xff))
+    .bytes();
+  await assert.rejects(
+    verifyHostSignature("rsa-sha2-512", badExp, new Uint8Array(0), data),
+    /bad rsa public key/,
+  );
+
+  const ed = await generateEd25519();
+  await assert.rejects(
+    verifyHostSignature("rsa-sha2-512", ed.publicBlob, new Uint8Array(0), data),
+    /does not match/,
+  );
+  assert.match(await fingerprint(h512.blob), /^SHA256:[A-Za-z0-9+/]{43}$/);
+});
+
+void test("sftp list reads a directory with attributes and closes its handle", async () => {
+  const host = await generateEd25519();
+  const { client, server } = createSocketPair();
+  const files = {
+    "/data/a.zip": new Uint8Array(7),
+    "/data/b.zip": new Uint8Array(70_000),
+    "/data/sub/c.zip": new Uint8Array(1),
+    "/other.txt": new Uint8Array(3),
+  } satisfies Record<string, Uint8Array>;
+  const served = serveOnce(server, { username: "ada", password: "analyzer", host, files });
+  const ssh = await Client.connect(client, {
+    username: "ada",
+    password: "analyzer",
+    hostKey: () => true,
+  });
+  let listed: Array<unknown> = [];
+  let root: Array<string> = [];
+  let afterList = 0;
+  try {
+    const sftp = await ssh.sftp();
+    listed = await sftp.list("/data/");
+    root = (await sftp.list("/")).map((entry) => entry.filename);
+    await assert.rejects(() => sftp.list("/data/", { maxEntries: 1 }), /exceeded 1 entries/);
+    // The handle is closed and the client is free for the next operation.
+    const reader = (await sftp.get("/data/a.zip")).getReader();
+    while (!(await reader.read()).done) {
+      afterList += 1;
+    }
+  } finally {
+    await ssh.close().catch(() => undefined);
+    await served.catch(() => undefined);
+  }
+  assert.deepEqual(listed, [
+    { filename: "a.zip", longname: "a.zip", attrs: { size: 7, permissions: 0o10_0644 } },
+    { filename: "b.zip", longname: "b.zip", attrs: { size: 70_000, permissions: 0o10_0644 } },
+  ]);
+  assert.deepEqual(root, ["other.txt"]);
+  assert.equal(afterList, 1);
+});
+
+void test("sftp NAME parsing reads every ATTRS field and refuses impossible counts", () => {
+  const w = new Writer().u8(104).u32(5).u32(1).str("f").str("-rw f");
+  w.u32(0x80_00_00_0f)
+    .u64(2 ** 40)
+    .u32(1)
+    .u32(2)
+    .u32(0o10_0600)
+    .u32(3)
+    .u32(4);
+  w.u32(1).str("ext@x").str("v");
+  assert.deepEqual(parseFxp(w.bytes()).entries, [
+    {
+      filename: "f",
+      longname: "-rw f",
+      attrs: { size: 2 ** 40, uid: 1, gid: 2, permissions: 0o10_0600, atime: 3, mtime: 4 },
+    },
+  ]);
+  assert.throws(() => parseFxp(new Writer().u8(104).u32(5).u32(1_000_000).bytes()), /name count/);
 });

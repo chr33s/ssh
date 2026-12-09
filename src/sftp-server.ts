@@ -15,6 +15,7 @@ import {
   FxpFramer,
   parseFxp,
   statusPacket,
+  writeAttrs,
 } from "./sftp.ts";
 import type { Fxp } from "./sftp.ts";
 
@@ -33,6 +34,8 @@ export async function runSftpServer(
   kex?: KexState,
 ): Promise<void> {
   const handles = new Map<number, string>();
+  // Directory handles: the directory path, or null once its one READDIR batch was sent.
+  const dirHandles = new Map<number, string | null>();
   const buffers = new Map<string, GrowableFile>();
   for (const [path, bytes] of files) {
     const copy = new Uint8Array(bytes.length);
@@ -152,7 +155,35 @@ export async function runSftpServer(
         await sendFxp(w.bytes());
         continue;
       }
+      if (msg.type === FXP.OPENDIR && msg.path !== undefined) {
+        const id = nextHandle++;
+        dirHandles.set(id, msg.path);
+        const w = new Writer(17).u32(0).u8(FXP.HANDLE).u32(msg.id).str(encodeU32(id));
+        w.u32At(0, w.length - 4);
+        await sendFxp(w.bytes());
+        continue;
+      }
       const handleId = msg.handle && msg.handle.byteLength >= 4 ? readU32(msg.handle, 0) : 0;
+      if (msg.type === FXP.READDIR) {
+        const dir = dirHandles.get(handleId);
+        if (dir === undefined) {
+          await sendFxp(statusPacket(msg.id, FX.FAILURE, "bad handle"));
+        } else if (dir === null) {
+          await sendFxp(statusPacket(msg.id, FX.EOF, "eof"));
+        } else {
+          dirHandles.set(handleId, null);
+          const names = [...buffers].filter(([name]) => parentOf(name) === trimDir(dir));
+          const w = new Writer(64).u32(0).u8(FXP.NAME).u32(msg.id).u32(names.length);
+          for (const [name, entry] of names) {
+            const base = name.slice(name.lastIndexOf("/") + 1);
+            w.str(base).str(base);
+            writeAttrs(w, { size: entry.len, permissions: 0o10_0644 });
+          }
+          w.u32At(0, w.length - 4);
+          await sendFxp(w.bytes());
+        }
+        continue;
+      }
       const path = handles.get(handleId);
       if (
         msg.type === FXP.READ &&
@@ -193,6 +224,10 @@ export async function runSftpServer(
         await sendFxp(statusPacket(msg.id, FX.OK, ""));
         continue;
       }
+      if (msg.type === FXP.CLOSE && dirHandles.delete(handleId)) {
+        await sendFxp(statusPacket(msg.id, FX.OK, ""));
+        continue;
+      }
       if (msg.type === FXP.CLOSE) {
         if (path !== undefined) {
           flushFile(path);
@@ -214,4 +249,16 @@ export async function runSftpServer(
     }
     framer.clear();
   }
+}
+
+/** `dir` without trailing slashes; `.` and the empty path are the root of relative names. */
+function trimDir(dir: string): string {
+  const trimmed = dir.replace(/\/+$/, "");
+  return trimmed === "." ? "" : trimmed === "" && dir.startsWith("/") ? "/" : trimmed;
+}
+
+/** Directory of a file path in the same form as {@link trimDir}. */
+function parentOf(path: string): string {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? "" : at === 0 ? "/" : path.slice(0, at);
 }

@@ -39,7 +39,7 @@ import type { SftpStats } from "./sftp.ts";
 import type { SshSocket } from "./socket.ts";
 import type { TraceFn } from "./trace.ts";
 
-export const CLIENT_IDENT = "SSH-2.0-ssh2-cf_0.1";
+export const CLIENT_IDENT = "SSH-2.0-ssh2-cf_0.2";
 
 const DEFAULT_MAX_CHANNELS = 16;
 const DEFAULT_CHANNEL_CLOSE_TIMEOUT_MS = 1000;

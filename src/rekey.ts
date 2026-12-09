@@ -8,7 +8,7 @@ import {
   sharedSecretMpint,
   x25519Shared,
 } from "./kex.ts";
-import { fingerprint, parseEd25519PublicBlob, verifyEd25519 } from "./keys.ts";
+import { fingerprint, verifyHostSignature } from "./keys.ts";
 import type { HostKeyInfo } from "./keys.ts";
 import { buildKexInit, disconnectError, MSG, parseKexInit } from "./messages.ts";
 import { assertWired, negotiate, rekeyProposals, wrongKexGuess } from "./negotiate.ts";
@@ -209,8 +209,7 @@ async function finishClientKex(opts: {
       serverPublic,
       sharedMpint: shared,
     });
-    const publicRaw = parseEd25519PublicBlob(hostBlob);
-    if (!(await verifyEd25519(publicRaw, signature, hash))) {
+    if (!(await verifyHostSignature(opts.neg.hostKey, hostBlob, signature, hash))) {
       throw new SshError("ssh: host signature failed");
     }
     if (opts.pinnedHostBlob && !equalBytes(hostBlob, opts.pinnedHostBlob)) {
@@ -218,7 +217,7 @@ async function finishClientKex(opts: {
     }
     if (!opts.pinnedHostBlob || opts.verifyHostKeyOnRekey) {
       const fp = await fingerprint(hostBlob);
-      if (!(await opts.hostKey({ algo: "ssh-ed25519", blob: hostBlob, fingerprint: fp }))) {
+      if (!(await opts.hostKey({ algo: opts.neg.hostKey, blob: hostBlob, fingerprint: fp }))) {
         throw new SshError(`ssh: host key rejected (${fp})`);
       }
     }

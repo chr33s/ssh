@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { AesGcmCipher, importAesGcmKey } from "../src/aead.ts";
 import { Reader, Writer } from "../src/bytes.ts";
 import { Conn } from "../src/conn.ts";
-import { AesCtrEtmCipher, importAesCtr, importHmacSha256 } from "../src/ctr.ts";
+import { AesCtrCipher, importAesCtr, importHmacSha256 } from "../src/ctr.ts";
 import { SshError } from "../src/errors.ts";
 import { decodeClearPacket, encodeClearPacket } from "../src/frame.ts";
 import { parseEd25519PublicBlob, parseOpenSshPrivate } from "../src/keys.ts";
@@ -183,7 +183,7 @@ void test("property: clear, AES-GCM, and AES-CTR-EtM framing survive arbitrary p
     const makeCipher = async () =>
       mode.startsWith("gcm")
         ? new AesGcmCipher(await importAesGcmKey(keyRaw), ivRaw)
-        : new AesCtrEtmCipher(await importAesCtr(keyRaw), await importHmacSha256(macRaw), ivRaw);
+        : new AesCtrCipher(await importAesCtr(keyRaw), await importHmacSha256(macRaw), ivRaw);
 
     const enc = await makeCipher();
     const dec = await makeCipher();

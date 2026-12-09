@@ -15,7 +15,7 @@ import { Client } from "../src/client.ts";
 import type { ConnectOptions, ExecResult } from "../src/client.ts";
 import type { SshSocket } from "../src/socket.ts";
 import { createSocketPair } from "../src/memory.ts";
-import { parseOpenSshPrivate } from "../src/keys.ts";
+import { fingerprint, parseOpenSshPrivate } from "../src/keys.ts";
 import type { Identity } from "../src/keys.ts";
 import { CLIENT_DEFAULTS } from "../src/negotiate.ts";
 import type { Proposals } from "../src/negotiate.ts";
@@ -139,10 +139,15 @@ const privateHostKey = ssh2utils.generateKeyPairSync("ed25519").private;
 
 function withSsh2Server(
   onConnection: (conn: Connection) => void,
-  opts?: { banner?: string },
+  opts?: { banner?: string; hostKey?: string; algorithms?: ssh2.Algorithms },
 ): Promise<{ port: number; close: () => void }> {
   return new Promise((resolve) => {
-    const server = new Ssh2Server({ hostKeys: [privateHostKey], banner: opts?.banner }, (conn) => {
+    const config = {
+      hostKeys: [opts?.hostKey ?? privateHostKey],
+      banner: opts?.banner,
+      algorithms: opts?.algorithms,
+    };
+    const server = new Ssh2Server(config, (conn) => {
       conn.on("authentication", (ctx) => {
         if (ctx.method === "password" && ctx.username === USER && ctx.password === PASSWORD) {
           ctx.accept();
@@ -755,4 +760,104 @@ void test("multiplexed exec and sftp channels run concurrently on one Client aga
   } finally {
     close();
   }
+});
+
+void test("an RSA host key with aes-ctr and each hmac-sha2 against an ssh2 server", async () => {
+  const rsa = ssh2utils.generateKeyPairSync("rsa", { bits: 2048 });
+  const parsed = ssh2utils.parseKey(rsa.public);
+  assert.ok(!(parsed instanceof Error));
+  const expected = await fingerprint(new Uint8Array(parsed.getPublicSSH()));
+  const { STATUS_CODE } = ssh2utils.sftp;
+  for (const hmac of [
+    "hmac-sha2-256",
+    "hmac-sha2-512",
+    "hmac-sha2-256-etm@openssh.com",
+    "hmac-sha2-512-etm@openssh.com",
+  ] as const) {
+    const { port, close } = await withSsh2Server(
+      (conn) => {
+        conn.on("session", (accept) => {
+          accept().on("sftp", (acceptSftp) => {
+            const sftp = acceptSftp();
+            let listed = false;
+            sftp.on("OPENDIR", (id: number) => sftp.handle(id, Buffer.from("d")));
+            sftp.on("READDIR", (id: number) => {
+              if (listed) {
+                sftp.status(id, STATUS_CODE.EOF);
+                return;
+              }
+              listed = true;
+              const attrs = { mode: 0o10_0644, size: 2 ** 33, uid: 0, gid: 0, atime: 1, mtime: 2 };
+              const dir = { mode: 0o04_0755, size: 0, uid: 0, gid: 0, atime: 1, mtime: 2 };
+              sftp.name(id, [
+                { filename: "CA.zip", longname: "-rw-r--r-- CA.zip", attrs },
+                { filename: "old", longname: "drwxr-xr-x old", attrs: dir },
+              ]);
+            });
+            sftp.on("CLOSE", (id: number) => sftp.status(id, STATUS_CODE.OK));
+          });
+        });
+      },
+      {
+        hostKey: rsa.private,
+        algorithms: {
+          serverHostKey: ["rsa-sha2-512", "rsa-sha2-256"],
+          cipher: ["aes128-ctr", "aes256-ctr"],
+          hmac: [hmac],
+        },
+      },
+    );
+    const seen: Array<{ algo: string; fingerprint: string }> = [];
+    const socket = await nodeSocket(port);
+    try {
+      const ssh = await Client.connect(socket, {
+        username: USER,
+        password: PASSWORD,
+        hostKey: (info) => {
+          seen.push({ algo: info.algo, fingerprint: info.fingerprint });
+          return info.fingerprint === expected;
+        },
+      });
+      const sftp = await ssh.sftp();
+      const entries = await sftp.list(".");
+      await sftp.close();
+      await ssh.close();
+      assert.deepEqual(
+        entries.map((entry) => [entry.filename, entry.attrs.size, entry.attrs.permissions]),
+        [
+          ["CA.zip", 2 ** 33, 0o10_0644],
+          ["old", 0, 0o04_0755],
+        ],
+        hmac,
+      );
+      assert.deepEqual(seen, [{ algo: "rsa-sha2-512", fingerprint: expected }], hmac);
+    } finally {
+      close();
+    }
+  }
+});
+
+void test("a pinned RSA host key that does not match is refused before login", async () => {
+  const rsa = ssh2utils.generateKeyPairSync("rsa", { bits: 2048 });
+  let authenticated = false;
+  const { port, close } = await withSsh2Server(
+    () => {
+      authenticated = true;
+    },
+    { hostKey: rsa.private, algorithms: { serverHostKey: ["rsa-sha2-256"] } },
+  );
+  const socket = await nodeSocket(port);
+  try {
+    await assert.rejects(
+      Client.connect(socket, {
+        username: USER,
+        password: PASSWORD,
+        hostKey: (info) => info.algo === "rsa-sha2-256" && info.fingerprint === "SHA256:nope",
+      }),
+      /host key rejected/,
+    );
+  } finally {
+    close();
+  }
+  assert.equal(authenticated, false);
 });

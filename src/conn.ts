@@ -291,25 +291,33 @@ export class Conn {
     if (!cipher) {
       throw this.poison(new SshError("ssh: cipher not installed"));
     }
+    const frameTotal = async (wire: Uint8Array): Promise<number> => {
+      try {
+        return await cipher.frameTotal(wire);
+      } catch (error) {
+        throw this.poison(error);
+      }
+    };
+    const open = async (wire: Uint8Array) => {
+      let opened: { payload: Uint8Array<ArrayBuffer>; total: number } | null;
+      try {
+        opened = await cipher.open(wire, this.inSeq);
+      } catch (error) {
+        throw this.poison(error);
+      }
+      if (!opened) {
+        throw this.poison(new SshError("ssh: bad sealed packet"));
+      }
+      return opened;
+    };
     // Zero-copy fast path: open directly from socket chunk when ByteBuf is empty.
+    let knownTotal: number | undefined;
     if (this.buf.length === 0) {
       const chunk = await this.readChunk(signal);
-      if (chunk.length >= 4) {
-        const packetLen = readU32(chunk);
-        if (packetLen < 5 || packetLen > MAX_PACKET) {
-          throw this.poison(new SshError("ssh: bad packet length"));
-        }
-        const total = 4 + packetLen + cipher.tagLen;
-        if (chunk.length >= total) {
-          let opened: { payload: Uint8Array<ArrayBuffer>; total: number } | null;
-          try {
-            opened = await cipher.open(chunk, this.inSeq);
-          } catch (error) {
-            throw this.poison(error);
-          }
-          if (!opened) {
-            throw this.poison(new SshError("ssh: bad sealed packet"));
-          }
+      if (chunk.length >= cipher.headLen) {
+        knownTotal = await frameTotal(chunk);
+        if (chunk.length >= knownTotal) {
+          const opened = await open(chunk);
           if (chunk.length > opened.total) {
             this.buf.push(chunk.subarray(opened.total));
           }
@@ -319,22 +327,12 @@ export class Conn {
       }
       this.buf.push(chunk);
     }
-    await this.ensure(4, signal);
-    const packetLen = readU32(this.buf.peek());
-    if (packetLen < 5 || packetLen > MAX_PACKET) {
-      throw this.poison(new SshError("ssh: bad packet length"));
+    if (knownTotal === undefined) {
+      await this.ensure(cipher.headLen, signal);
+      knownTotal = await frameTotal(this.buf.peek());
     }
-    const total = 4 + packetLen + cipher.tagLen;
-    await this.ensure(total, signal);
-    let opened: { payload: Uint8Array<ArrayBuffer>; total: number } | null;
-    try {
-      opened = await cipher.open(this.buf.peek(), this.inSeq);
-    } catch (error) {
-      throw this.poison(error);
-    }
-    if (!opened) {
-      throw this.poison(new SshError("ssh: bad sealed packet"));
-    }
+    await this.ensure(knownTotal, signal);
+    const opened = await open(this.buf.peek());
     this.buf.consume(opened.total);
     this.noteIn(opened.payload, true, opened.total);
     return opened.payload;

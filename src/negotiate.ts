@@ -17,16 +17,24 @@ export const STRICT_SERVER = "kex-strict-s-v00@openssh.com";
 
 const STRICT = new Set([STRICT_CLIENT, STRICT_SERVER]);
 
+/** HMACs wired with aes*-ctr, EtM first. Plain hmac-sha2 is encrypt-and-MAC (RFC 4253 §6.4). */
+const CTR_MACS = [
+  "hmac-sha2-256-etm@openssh.com",
+  "hmac-sha2-512-etm@openssh.com",
+  "hmac-sha2-256",
+  "hmac-sha2-512",
+];
+
 /**
- * What this sketch will actually speak.
- * MAC names are accepted and then ignored: AES-GCM is AEAD, so the MAC
+ * What this client will actually speak.
+ * With AES-GCM (AEAD) the MAC names are accepted and then ignored: the MAC
  * negotiation exists only because KEXINIT requires a non-empty overlap.
  */
 export const WIRED = {
   kex: new Set(["curve25519-sha256", "curve25519-sha256@libssh.org"]),
-  hostKey: new Set(["ssh-ed25519"]),
+  hostKey: new Set(["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"]),
   cipher: new Set(["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"]),
-  mac: new Set(["hmac-sha2-256-etm@openssh.com"]),
+  mac: new Set(CTR_MACS),
   compression: new Set(["none"]),
 };
 
@@ -37,11 +45,11 @@ export const WIRED = {
  */
 export const CLIENT_DEFAULTS: Proposals = {
   kex: ["curve25519-sha256", "curve25519-sha256@libssh.org", STRICT_CLIENT],
-  hostKey: ["ssh-ed25519"],
+  hostKey: ["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"],
   cipherC2S: ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"],
   cipherS2C: ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"],
-  macC2S: ["hmac-sha2-256-etm@openssh.com"],
-  macS2C: ["hmac-sha2-256-etm@openssh.com"],
+  macC2S: CTR_MACS,
+  macS2C: CTR_MACS,
   compC2S: ["none"],
   compS2C: ["none"],
 };
@@ -178,9 +186,8 @@ export function assertWired(neg: Negotiated, opts?: { strictKex?: boolean }): vo
   }
   const ctr = neg.cipherC2S.endsWith("-ctr") || neg.cipherS2C.endsWith("-ctr");
   if (ctr) {
-    const etm = "hmac-sha2-256-etm@openssh.com";
-    if (neg.macC2S !== etm || neg.macS2C !== etm) {
-      throw new SshError("ssh: aes-ctr requires hmac-sha2-256-etm");
+    if (!WIRED.mac.has(neg.macC2S) || neg.macC2S !== neg.macS2C) {
+      throw new SshError(`ssh: mac not wired with aes-ctr: ${neg.macC2S} / ${neg.macS2C}`);
     }
     const strict = opts?.strictKex ?? neg.strictKex;
     if (!strict) {
