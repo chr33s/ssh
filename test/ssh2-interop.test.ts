@@ -139,7 +139,13 @@ const privateHostKey = ssh2utils.generateKeyPairSync("ed25519").private;
 
 function withSsh2Server(
   onConnection: (conn: Connection) => void,
-  opts?: { banner?: string; hostKey?: string; algorithms?: ssh2.Algorithms },
+  opts?: {
+    banner?: string;
+    hostKey?: string;
+    algorithms?: ssh2.Algorithms;
+    /** When set, publickey auth accepts only this key and verifies its signature. */
+    userKey?: { publicKey: string; signed: Array<string> };
+  },
 ): Promise<{ port: number; close: () => void }> {
   return new Promise((resolve) => {
     const config = {
@@ -151,6 +157,25 @@ function withSsh2Server(
       conn.on("authentication", (ctx) => {
         if (ctx.method === "password" && ctx.username === USER && ctx.password === PASSWORD) {
           ctx.accept();
+        } else if (ctx.method === "publickey" && opts?.userKey) {
+          const key = ssh2utils.parseKey(opts.userKey.publicKey);
+          if (key instanceof Error || Array.isArray(key)) {
+            throw new Error("bad user key");
+          }
+          const verified =
+            ctx.username === USER &&
+            ctx.signature !== undefined &&
+            ctx.blob !== undefined &&
+            Buffer.compare(ctx.key.data, key.getPublicSSH()) === 0 &&
+            key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true;
+          if (ctx.signature) {
+            opts.userKey.signed.push(`${ctx.hashAlgo ?? ""}:${verified}`);
+          }
+          if (verified) {
+            ctx.accept();
+          } else {
+            ctx.reject(["publickey"]);
+          }
         } else if (
           ctx.method === "publickey" &&
           ctx.username === USER &&
@@ -282,6 +307,32 @@ void test("public key auth against an ssh2 server", async () => {
     const result = await ourExec(port, { identity }, "true");
     assert.equal(new TextDecoder().decode(result.stdout), "ok");
     assert.equal(result.code, 0);
+  } finally {
+    close();
+  }
+});
+
+void test("rsa public key auth against an ssh2 server signs rsa-sha2-512", async () => {
+  const pair = ssh2utils.generateKeyPairSync("rsa", { bits: 2048 });
+  const identity = await parseOpenSshPrivate(pair.private);
+  const signed: Array<string> = [];
+  const { port, close } = await withSsh2Server(
+    (conn) => {
+      conn.on("session", (accept) => {
+        accept().on("exec", (acceptExec) => {
+          const stream = acceptExec();
+          stream.write("rsa");
+          stream.exit(0);
+          stream.end();
+        });
+      });
+    },
+    { userKey: { publicKey: pair.public, signed } },
+  );
+  try {
+    const result = await ourExec(port, { identity }, "true");
+    assert.equal(new TextDecoder().decode(result.stdout), "rsa");
+    assert.deepEqual(signed, ["sha512:true"]);
   } finally {
     close();
   }

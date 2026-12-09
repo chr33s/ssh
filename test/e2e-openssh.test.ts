@@ -15,6 +15,7 @@ const USER = process.env.SSH_E2E_USER ?? "ada";
 const PASSWORD = process.env.SSH_E2E_PASSWORD ?? "analyzer";
 const KEY_PATH = process.env.SSH_E2E_KEY_PATH ?? "/keys/id_ed25519";
 const ENC_KEY_PATH = process.env.SSH_E2E_ENC_KEY_PATH ?? "/keys/id_ed25519_enc";
+const RSA_KEY_PATH = process.env.SSH_E2E_RSA_KEY_PATH ?? "/keys/id_rsa";
 const ENC_KEY_PASSPHRASE = process.env.SSH_E2E_ENC_KEY_PASSPHRASE ?? "s3cret-pass";
 const HOST_FP = process.env.SSH_E2E_HOST_FP;
 
@@ -124,7 +125,7 @@ void test("openssh e2e: password auth and exec stdout/stderr/exit code", { skip 
 });
 
 void test(
-  "openssh e2e: public key auth with unencrypted and passphrase-encrypted ssh-keygen keys",
+  "openssh e2e: public key auth with unencrypted, passphrase-encrypted and rsa ssh-keygen keys",
   { skip },
   async () => {
     const plainId = await parseOpenSshPrivate(readFileSync(KEY_PATH, "utf8"));
@@ -145,6 +146,16 @@ void test(
       assert.equal(res.code, 0);
     } finally {
       await ssh2.close();
+    }
+
+    const rsaId = await parseOpenSshPrivate(readFileSync(RSA_KEY_PATH, "utf8"));
+    const ssh3 = await connectSsh({ password: undefined, identity: rsaId });
+    try {
+      const res = textResult(await ssh3.exec("whoami"));
+      assert.equal(res.stdout.trim(), USER);
+      assert.equal(res.code, 0);
+    } finally {
+      await ssh3.close();
     }
   },
 );

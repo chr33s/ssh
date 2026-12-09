@@ -10,11 +10,11 @@ The dial is [`cloudflare:sockets`](https://developers.cloudflare.com/workers/run
 - Host keys: `ssh-ed25519`, then `rsa-sha2-512` and `rsa-sha2-256` (RSA keys of 2048 bits or more; `ssh-rsa` SHA-1 signatures are refused)
 - `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com` (preferred)
 - `aes128-ctr` and `aes256-ctr` with `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256` or `hmac-sha2-512` (EtM preferred), only when strict kex was negotiated
-- Password and public-key auth
+- Password and public-key auth: `ssh-ed25519`, or RSA keys of 2048 bits or more signing `rsa-sha2-512` (retried as `rsa-sha2-256` if refused; SHA-1 `ssh-rsa` is never offered)
 - Multiplexed channels (`maxChannels`, default 16): streaming `exec`, `pty-req` + `shell` (with `resize()`), pipelined SFTP get/put, SFTP directory listing (`list`, with size, mode, owner and times), and `direct-tcpip` (`SshSocket`-compatible for ProxyJump chaining)
 - `AbortSignal` / `timeoutMs` on connect, channel open, exec, SFTP, and close; `maxOutputBytes` guard on buffered `exec` / `execCommand`
 - Rekey after 1 GiB (bounded held packets and bytes). The first exchange hash stays the session id. Sequence numbers reset only on the first NEWKEYS
-- OpenSSH private keys, including `aes128-ctr` / `aes256-ctr` with lazy-loaded `bcrypt-pbkdf`
+- OpenSSH private keys (`ssh-ed25519` and `ssh-rsa`), including `aes128-ctr` / `aes256-ctr` with lazy-loaded `bcrypt-pbkdf`
 
 `hostKey` is required. Nothing is trusted on first sight.
 

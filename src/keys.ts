@@ -9,12 +9,18 @@ const ED25519_PKCS8_PREFIX = Uint8Array.from([
 const OPENSSH_KEY_MAGIC = utf8("openssh-key-v1\0");
 
 /**
- * Imported Ed25519 identity. `CryptoKey` is not bound to a single request I/O context
+ * Imported Ed25519 or RSA identity. `CryptoKey` is not bound to a single request I/O context
  * on Cloudflare Workers, so callers can lazily parse once and cache the `Identity`
  * across requests in the isolate (especially important for passphrase-encrypted keys).
  */
 export type Identity = {
+  /** Key type. Absent means `ssh-ed25519`. */
+  type?: "ssh-ed25519" | "ssh-rsa";
+  /** The Ed25519 key, or the RSA key imported for `rsa-sha2-512`. */
   privateKey: CryptoKey;
+  /** RSA only: the same key imported for `rsa-sha2-256`, tried when the server refuses SHA-512. */
+  privateKeySha256?: CryptoKey;
+  /** Raw Ed25519 public key. Empty for RSA. */
   publicRaw: Uint8Array<ArrayBuffer>;
   publicBlob: Uint8Array<ArrayBuffer>;
 };
@@ -101,6 +107,41 @@ export async function signEd25519(
   return new Writer(83).str("ssh-ed25519").str(sig).bytes();
 }
 
+/** Public key signature algorithms `identity` can sign with, most preferred first. */
+export function identityAlgorithms(identity: Identity): Array<string> {
+  if (identity.type !== "ssh-rsa") {
+    return ["ssh-ed25519"];
+  }
+  return identity.privateKeySha256 ? ["rsa-sha2-512", "rsa-sha2-256"] : ["rsa-sha2-512"];
+}
+
+/** SSH signature blob of `data` signed by `identity` with `algo` (one of {@link identityAlgorithms}). */
+export async function signWithIdentity(
+  identity: Identity,
+  algo: string,
+  data: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (identity.type !== "ssh-rsa") {
+    if (algo !== "ssh-ed25519") {
+      throw new SshError(`ssh: ed25519 identity cannot sign ${algo}`);
+    }
+    return signEd25519(identity.privateKey, data);
+  }
+  const key =
+    algo === "rsa-sha2-512"
+      ? identity.privateKey
+      : algo === "rsa-sha2-256"
+        ? identity.privateKeySha256
+        : undefined;
+  if (!key) {
+    throw new SshError(`ssh: rsa identity cannot sign ${algo}`);
+  }
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, asBufferSource(data)),
+  );
+  return new Writer(8 + algo.length + sig.length).str(algo).str(sig).bytes();
+}
+
 export async function verifyEd25519(
   publicRaw: Uint8Array,
   signatureBlob: Uint8Array,
@@ -118,8 +159,9 @@ export async function verifyEd25519(
   return crypto.subtle.verify({ name: "Ed25519" }, key, asBufferSource(sig), asBufferSource(data));
 }
 
-/** Smallest RSA host key accepted, in bits. OpenSSH accepts 1024; 2048 is the NIST floor. */
+/** Smallest RSA key accepted, in bits. OpenSSH accepts 1024; 2048 is the NIST floor. */
 const RSA_MIN_BITS = 2048;
+const RSA_MAX_BITS = 16_384;
 
 const RSA_SIG_HASH = new Map<string, "SHA-256" | "SHA-512">([
   ["rsa-sha2-256", "SHA-256"],
@@ -186,7 +228,7 @@ export async function verifyHostSignature(
     throw new SshError("ssh: bad rsa public key");
   }
   const bits = bitLength(n);
-  if (bits < RSA_MIN_BITS || bits > 16_384) {
+  if (bits < RSA_MIN_BITS || bits > RSA_MAX_BITS) {
     throw new SshError(`ssh: rsa host key size not accepted: ${bits} bits`);
   }
   const sig = new Reader(signatureBlob);
@@ -215,6 +257,71 @@ export async function verifyHostSignature(
   return crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, padded, asBufferSource(data));
 }
 
+function toBigInt(magnitude: Uint8Array): bigint {
+  let value = 0n;
+  for (const b of magnitude) {
+    value = (value << 8n) | BigInt(b);
+  }
+  return value;
+}
+
+function fromBigInt(value: bigint): Uint8Array {
+  const hex = value.toString(16);
+  const padded = hex.length % 2 === 0 ? hex : `0${hex}`;
+  const out = new Uint8Array(padded.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(padded.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/**
+ * Imports an openssh-key-v1 `ssh-rsa` private key (`n`, `e`, `d`, `iqmp`, `p`, `q`) for
+ * `rsa-sha2-512` and `rsa-sha2-256` signing. `outerPublic` must be its public blob.
+ */
+async function rsaIdentity(parsed: Reader, outerPublic: Uint8Array): Promise<Identity> {
+  const [n, e, d, iqmp, p, q] = Array.from({ length: 6 }, () => mpintMagnitude(parsed.strView()));
+  const bits = bitLength(n);
+  if (bits < RSA_MIN_BITS || bits > RSA_MAX_BITS) {
+    throw new SshError(`ssh: rsa key size not accepted: ${bits} bits`);
+  }
+  const [bn, bd, bp, bq] = [n, d, p, q].map(toBigInt);
+  if (bp * bq !== bn || e.length === 0 || d.length === 0) {
+    throw new SshError("ssh: bad rsa private key");
+  }
+  const publicBlob = new Writer(32 + n.length + e.length).str("ssh-rsa").mpint(e).mpint(n).bytes();
+  if (!equalBytes(outerPublic, publicBlob)) {
+    throw new SshError("ssh: rsa public key mismatch");
+  }
+  const jwk: JsonWebKey = {
+    kty: "RSA",
+    n: base64Url(n),
+    e: base64Url(e),
+    d: base64Url(d),
+    p: base64Url(p),
+    q: base64Url(q),
+    dp: base64Url(fromBigInt(bd % (bp - 1n))),
+    dq: base64Url(fromBigInt(bd % (bq - 1n))),
+    qi: base64Url(iqmp),
+  };
+  const importFor = async (hash: "SHA-256" | "SHA-512") => {
+    try {
+      return await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash }, false, [
+        "sign",
+      ]);
+    } catch {
+      throw new SshError("ssh: bad rsa private key");
+    }
+  };
+  return {
+    type: "ssh-rsa",
+    privateKey: await importFor("SHA-512"),
+    privateKeySha256: await importFor("SHA-256"),
+    publicRaw: new Uint8Array(0),
+    publicBlob,
+  };
+}
+
 export async function fingerprint(blob: Uint8Array): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", asBufferSource(blob)));
   let bin = "";
@@ -225,7 +332,8 @@ export async function fingerprint(blob: Uint8Array): Promise<string> {
 }
 
 /**
- * openssh-key-v1 ed25519.
+ * openssh-key-v1 `ssh-ed25519` or `ssh-rsa` (2048 to 16384 bits, signing `rsa-sha2-512` or
+ * `rsa-sha2-256`; never SHA-1 `ssh-rsa`).
  * `none` is clear. `aes128-ctr` / `aes256-ctr` with kdf `bcrypt` is unwrapped
  * with a lazy-loaded bcrypt_pbkdf so unencrypted keys and password auth pay no
  * cold-start cost.
@@ -311,19 +419,26 @@ export async function parseOpenSshPrivate(
       throw new SshError("ssh: bad openssh checkint");
     }
     const type = parsed.text();
-    if (type !== "ssh-ed25519") {
+    let identity: () => Promise<Identity>;
+    if (type === "ssh-rsa") {
+      const rsa = await rsaIdentity(parsed, outerPublic);
+      identity = async () => rsa;
+    } else if (type === "ssh-ed25519") {
+      const publicRaw = parsed.str();
+      priv = parsed.strView();
+      if (publicRaw.length !== 32 || priv.length !== 64) {
+        throw new SshError("ssh: bad ed25519 private key");
+      }
+      if (
+        !equalBytes(priv.subarray(32), publicRaw) ||
+        !equalBytes(outerPublic, ed25519PublicBlob(publicRaw))
+      ) {
+        throw new SshError("ssh: ed25519 public key mismatch");
+      }
+      const seed = priv.subarray(0, 32);
+      identity = () => identityFromSeed(seed, publicRaw);
+    } else {
       throw new SshError(`ssh: private key not wired: ${type}`);
-    }
-    const publicRaw = parsed.str();
-    priv = parsed.strView();
-    if (publicRaw.length !== 32 || priv.length !== 64) {
-      throw new SshError("ssh: bad ed25519 private key");
-    }
-    if (
-      !equalBytes(priv.subarray(32), publicRaw) ||
-      !equalBytes(outerPublic, ed25519PublicBlob(publicRaw))
-    ) {
-      throw new SshError("ssh: ed25519 public key mismatch");
     }
     parsed.strView();
     for (let i = 1; parsed.remaining() > 0; i++) {
@@ -331,7 +446,7 @@ export async function parseOpenSshPrivate(
         throw new SshError("ssh: bad openssh padding");
       }
     }
-    return await identityFromSeed(priv.subarray(0, 32), publicRaw);
+    return await identity();
   } finally {
     zeroBytes(bin, secret, priv);
   }

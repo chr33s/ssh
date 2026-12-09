@@ -232,6 +232,99 @@ void test("strict kex off keeps the sequence number moving", async () => {
   assert.equal(service?.encrypted, true);
 });
 
+void test("rsa identity signs rsa-sha2-512, falls back to rsa-sha2-256, and is refused as ssh-rsa", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const user = await parseOpenSshPrivate(openSshRsa(privateKey.export({ format: "jwk" })));
+  assert.equal(user.type, "ssh-rsa");
+  const host = await generateEd25519();
+
+  const run = async (publicKeyAlgorithms?: Array<string>) => {
+    const { client, server } = createSocketPair();
+    const served = serveOnce(server, {
+      username: "ada",
+      host,
+      authorizedKeys: [user.publicBlob],
+      publicKeyAlgorithms,
+      exec: () => ({ stdout: "rsa", code: 0 }),
+    });
+    const trace: Array<TraceEvent> = [];
+    const outcome = await Client.connect(client, {
+      username: "ada",
+      identity: user,
+      hostKey: () => true,
+      trace: (event) => trace.push(event),
+    }).then(async (ssh) => {
+      const result = await ssh.exec("id");
+      await ssh.close();
+      return new TextDecoder().decode(result.stdout);
+    }, String);
+    const attempts = trace.filter(
+      (event) =>
+        event.role === "client" && event.dir === "out" && event.msg === MSG.USERAUTH_REQUEST,
+    ).length;
+    return { outcome, attempts, ok: (await served).ok };
+  };
+
+  assert.deepEqual(await run(), { outcome: "rsa", attempts: 1, ok: true });
+  assert.deepEqual(await run(["rsa-sha2-256"]), { outcome: "rsa", attempts: 2, ok: true });
+  const refused = await run(["ssh-ed25519", "ssh-rsa"]);
+  assert.match(refused.outcome, /authentication failed/);
+  assert.equal(refused.attempts, 2);
+  assert.equal(refused.ok, false);
+});
+
+void test("rsa private keys below 2048 bits or with a mismatched public blob are refused", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const small = generateKeyPairSync("rsa", { modulusLength: 1024 }).privateKey;
+  await assert.rejects(
+    parseOpenSshPrivate(openSshRsa(small.export({ format: "jwk" }))),
+    /rsa key size not accepted: 1024 bits/,
+  );
+  const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+  const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+  await assert.rejects(
+    parseOpenSshPrivate(openSshRsa(key.export({ format: "jwk" }), other.export({ format: "jwk" }))),
+    /rsa public key mismatch/,
+  );
+});
+
+function base64UrlBytes(value: string | undefined): Uint8Array {
+  return Uint8Array.from(Buffer.from(value ?? "", "base64url"));
+}
+
+function rsaPublicBlob(k: JsonWebKey): Uint8Array {
+  return new Writer().str("ssh-rsa").mpint(base64UrlBytes(k.e)).mpint(base64UrlBytes(k.n)).bytes();
+}
+
+/** An unencrypted openssh-key-v1 `ssh-rsa` key built from a Node JWK; `outer` overrides the public half. */
+function openSshRsa(jwk: JsonWebKey, outer: JsonWebKey = jwk): string {
+  const secret = new Writer()
+    .u32(7)
+    .u32(7)
+    .str("ssh-rsa")
+    .mpint(base64UrlBytes(jwk.n))
+    .mpint(base64UrlBytes(jwk.e))
+    .mpint(base64UrlBytes(jwk.d))
+    .mpint(base64UrlBytes(jwk.qi))
+    .mpint(base64UrlBytes(jwk.p))
+    .mpint(base64UrlBytes(jwk.q))
+    .str("comment");
+  for (let i = 1; secret.bytes().length % 8 !== 0; i++) {
+    secret.u8(i);
+  }
+  const body = new Writer()
+    .raw(utf8("openssh-key-v1\0"))
+    .str("none")
+    .str("none")
+    .str(new Uint8Array(0))
+    .u32(1)
+    .str(rsaPublicBlob(outer))
+    .str(secret.bytes())
+    .bytes();
+  return `-----BEGIN OPENSSH PRIVATE KEY-----\n${Buffer.from(body).toString("base64")}\n-----END OPENSSH PRIVATE KEY-----\n`;
+}
+
 void test("public key auth and a rejected password", async () => {
   const host = await generateEd25519();
   const user = await generateEd25519();

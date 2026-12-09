@@ -17,7 +17,7 @@ import {
 } from "./channels.ts";
 import { Conn } from "./conn.ts";
 import { SshError } from "./errors.ts";
-import { parseEd25519PublicBlob, verifyEd25519 } from "./keys.ts";
+import { verifyHostSignature } from "./keys.ts";
 import type { Identity } from "./keys.ts";
 import { authFailure, MSG, serviceAccept } from "./messages.ts";
 import { PEER_DEFAULTS } from "./negotiate.ts";
@@ -51,8 +51,10 @@ export type ServeOptions = {
   dial?: (host: string, port: number) => SshSocket | Promise<SshSocket>;
   /** Invoked when a shell client sends `window-change`. */
   onResize?: (size: { columns: number; rows: number }) => void;
-  /** ssh-ed25519 public key blobs. Public key auth fails closed when this is omitted. */
+  /** `ssh-ed25519` or `ssh-rsa` public key blobs. Public key auth fails closed when this is omitted. */
   authorizedKeys?: ReadonlyArray<Uint8Array>;
+  /** Public key signature algorithms accepted. Default `ssh-ed25519`, `rsa-sha2-512`, `rsa-sha2-256`. */
+  publicKeyAlgorithms?: ReadonlyArray<string>;
 };
 
 export type ServeResult = { ok: true; command: string } | { ok: false };
@@ -137,7 +139,7 @@ async function authenticate(
       const signed = r.bool();
       const algo = r.text();
       const blob = r.str();
-      if (algo !== "ssh-ed25519") {
+      if (!(opts.publicKeyAlgorithms ?? PUBLIC_KEY_ALGORITHMS).includes(algo)) {
         await conn.send(authFailure());
         continue;
       }
@@ -162,7 +164,7 @@ async function authenticate(
         .bytes();
       if (
         allowsKey(opts.authorizedKeys, blob) &&
-        (await verifyEd25519(parseEd25519PublicBlob(blob), sig, toSign))
+        (await verifyHostSignature(algo, blob, sig, toSign).catch(() => false))
       ) {
         return true;
       }
@@ -173,6 +175,12 @@ async function authenticate(
   }
   return false;
 }
+
+const PUBLIC_KEY_ALGORITHMS: ReadonlyArray<string> = [
+  "ssh-ed25519",
+  "rsa-sha2-512",
+  "rsa-sha2-256",
+];
 
 function allowsKey(keys: ReadonlyArray<Uint8Array> | undefined, blob: Uint8Array): boolean {
   if (!keys) {

@@ -7,7 +7,8 @@ RUN apk add --no-cache openssh-server openssh-keygen openssh-sftp-server \
   && ssh-keygen -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key \
   && ssh-keygen -t ed25519 -N "" -f /keys/id_ed25519 \
   && ssh-keygen -t ed25519 -o -a 4 -Z aes256-ctr -N "s3cret-pass" -f /keys/id_ed25519_enc \
-  && cat /keys/id_ed25519.pub /keys/id_ed25519_enc.pub > /home/ada/.ssh/authorized_keys \
+  && ssh-keygen -t rsa -b 3072 -N "" -f /keys/id_rsa \
+  && cat /keys/id_ed25519.pub /keys/id_ed25519_enc.pub /keys/id_rsa.pub > /home/ada/.ssh/authorized_keys \
   && chown -R ada:ada /home/ada/.ssh \
   && chmod 700 /home/ada/.ssh \
   && chmod 600 /home/ada/.ssh/authorized_keys \

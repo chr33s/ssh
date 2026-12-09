@@ -21,7 +21,7 @@ import { Conn } from "./conn.ts";
 import type { CloseOptions } from "./conn.ts";
 import { SshError } from "./errors.ts";
 import { generateX25519 } from "./kex.ts";
-import { signEd25519 } from "./keys.ts";
+import { identityAlgorithms, signWithIdentity } from "./keys.ts";
 import type { HostKeyInfo, Identity } from "./keys.ts";
 import {
   buildKexInit,
@@ -1237,35 +1237,47 @@ async function authenticate(
   let reply: Uint8Array | null = null;
   if (opts.identity) {
     const blob = opts.identity.publicBlob;
-    const toSign = new Writer(128 + opts.username.length + blob.length)
-      .str(sessionId)
-      .u8(MSG.USERAUTH_REQUEST)
-      .str(opts.username)
-      .str("ssh-connection")
-      .str("publickey")
-      .bool(true)
-      .str("ssh-ed25519")
-      .str(blob)
-      .bytes();
-    const sig = await signEd25519(opts.identity.privateKey, toSign);
-    await conn.send(
-      new Writer(128 + opts.username.length + blob.length + sig.length)
+    const algos = identityAlgorithms(opts.identity);
+    for (const [index, algo] of algos.entries()) {
+      const toSign = new Writer(128 + opts.username.length + blob.length)
+        .str(sessionId)
         .u8(MSG.USERAUTH_REQUEST)
         .str(opts.username)
         .str("ssh-connection")
         .str("publickey")
         .bool(true)
-        .str("ssh-ed25519")
+        .str(algo)
         .str(blob)
-        .str(sig)
-        .bytes(),
-      signal,
-    );
-    reply = await recvSkip(conn, true, signal);
-    if (reply[0] === MSG.USERAUTH_SUCCESS) {
-      return;
+        .bytes();
+      const sig = await signWithIdentity(opts.identity, algo, toSign);
+      await conn.send(
+        new Writer(128 + opts.username.length + blob.length + sig.length)
+          .u8(MSG.USERAUTH_REQUEST)
+          .str(opts.username)
+          .str("ssh-connection")
+          .str("publickey")
+          .bool(true)
+          .str(algo)
+          .str(blob)
+          .str(sig)
+          .bytes(),
+        signal,
+      );
+      reply = await recvSkip(conn, true, signal);
+      if (reply[0] === MSG.USERAUTH_SUCCESS) {
+        return;
+      }
+      // An RSA key is retried with rsa-sha2-256 when the server still offers publickey.
+      if (reply[0] !== MSG.USERAUTH_FAILURE || index === algos.length - 1) {
+        break;
+      }
+      const r = new Reader(reply);
+      r.u8();
+      if (!r.names().includes("publickey")) {
+        break;
+      }
     }
-    if (reply[0] === MSG.USERAUTH_FAILURE && opts.password !== undefined) {
+    if (reply?.[0] === MSG.USERAUTH_FAILURE && opts.password !== undefined) {
       const r = new Reader(reply);
       r.u8();
       const methods = r.names();
