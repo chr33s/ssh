@@ -1,13 +1,8 @@
 import { equalBytes, Reader, Writer, zeroBytes } from "./bytes.ts";
 import type { Conn } from "./conn.ts";
 import { SshError } from "./errors.ts";
-import {
-  cipherPair,
-  exchangeHash,
-  generateX25519,
-  sharedSecretMpint,
-  x25519Shared,
-} from "./kex.ts";
+import { cipherPair, clientKexStart, exchangeHash, kexHash, kexUsesX25519 } from "./kex.ts";
+import type { EphemeralKexKey } from "./kex.ts";
 import { fingerprint, verifyHostSignature } from "./keys.ts";
 import type { HostKeyInfo } from "./keys.ts";
 import { buildKexInit, disconnectError, MSG, parseKexInit } from "./messages.ts";
@@ -19,24 +14,20 @@ export const MAX_HELD_BYTES = 2 * 1024 * 1024;
 
 type HostKeyCallback = (info: HostKeyInfo) => boolean | Promise<boolean>;
 
-type EphemeralX25519 = {
-  privateKey: CryptoKey;
-  publicRaw: Uint8Array<ArrayBuffer>;
-};
-
 export async function clientInitialKex(opts: {
   conn: Conn;
   proposals: Proposals;
   clientIdent: string;
   serverIdent: string;
   clientKex: Uint8Array;
-  ephPromise?: Promise<EphemeralX25519>;
+  ephPromise?: Promise<EphemeralKexKey>;
   hostKey: HostKeyCallback;
   signal?: AbortSignal;
 }): Promise<{
   hash: Uint8Array<ArrayBuffer>;
   hostBlob: Uint8Array<ArrayBuffer>;
   strictKex: boolean;
+  negotiated: Negotiated;
 }> {
   let skippedBeforeKex = 0;
   let serverKex: Uint8Array;
@@ -74,11 +65,11 @@ export async function clientInitialKex(opts: {
     pinnedHostBlob: null,
     verifyHostKeyOnRekey: true,
     hostKey: opts.hostKey,
-    ephPromise: opts.ephPromise,
+    ephPromise: kexUsesX25519(neg.kex) ? opts.ephPromise : undefined,
     signal: opts.signal,
     unlocked: false,
   });
-  return { hash, hostBlob, strictKex: neg.strictKex };
+  return { hash, hostBlob, strictKex: neg.strictKex, negotiated: neg };
 }
 
 /** Caller must hold `conn.withSendLock`. */
@@ -96,7 +87,7 @@ export async function clientRekey(opts: {
   theirKex?: Uint8Array;
   signal?: AbortSignal;
   unlocked?: boolean;
-}): Promise<void> {
+}): Promise<Negotiated> {
   const maxHeldBytes = opts.maxHeldBytes ?? MAX_HELD_BYTES;
   const held: Array<Uint8Array> = [];
   let heldBytes = 0;
@@ -159,6 +150,7 @@ export async function clientRekey(opts: {
     unlocked,
   });
   opts.conn.requeueAll(held);
+  return neg;
 }
 
 async function finishClientKex(opts: {
@@ -174,14 +166,14 @@ async function finishClientKex(opts: {
   pinnedHostBlob: Uint8Array | null;
   verifyHostKeyOnRekey: boolean;
   hostKey: HostKeyCallback;
-  ephPromise?: Promise<EphemeralX25519>;
+  ephPromise?: Promise<EphemeralKexKey>;
   signal?: AbortSignal;
   unlocked: boolean;
 }): Promise<{ hash: Uint8Array<ArrayBuffer>; hostBlob: Uint8Array<ArrayBuffer> }> {
   const send = (pkt: Uint8Array) =>
     opts.unlocked ? opts.conn.sendUnlocked(pkt, opts.signal) : opts.conn.send(pkt, opts.signal);
-  const eph = await (opts.ephPromise ?? generateX25519());
-  await send(new Writer(37).u8(MSG.KEXDH_INIT).str(eph.publicRaw).bytes());
+  const kx = await clientKexStart(opts.neg.kex, opts.ephPromise);
+  await send(new Writer(5 + kx.publicRaw.length).u8(MSG.KEXDH_INIT).str(kx.publicRaw).bytes());
 
   const replyPkt =
     opts.strictInitial !== null
@@ -195,8 +187,8 @@ async function finishClientKex(opts: {
   const serverPublic = reply.strView();
   const signature = reply.strView();
 
-  const sharedRaw = await x25519Shared(eph.privateKey, serverPublic);
-  const shared = sharedSecretMpint(sharedRaw);
+  const shared = await kx.finish(serverPublic);
+  const hashAlgo = kexHash(opts.neg.kex);
   let hash: Uint8Array<ArrayBuffer>;
   try {
     hash = await exchangeHash({
@@ -205,9 +197,10 @@ async function finishClientKex(opts: {
       clientKexInit: opts.clientKex,
       serverKexInit: opts.serverKex,
       hostKey: hostBlob,
-      clientPublic: eph.publicRaw,
+      clientPublic: kx.publicRaw,
       serverPublic,
       sharedMpint: shared,
+      hash: hashAlgo,
     });
     if (!(await verifyHostSignature(opts.neg.hostKey, hostBlob, signature, hash))) {
       throw new SshError("ssh: host signature failed");
@@ -234,11 +227,21 @@ async function finishClientKex(opts: {
     }
     const sessionId = opts.sessionId ?? hash;
     opts.conn.install(
-      await cipherPair("client", shared, hash, sessionId, opts.neg.cipherC2S, opts.neg.macC2S),
+      await cipherPair(
+        "client",
+        shared,
+        hash,
+        sessionId,
+        opts.neg.cipherC2S,
+        opts.neg.macC2S,
+        opts.neg.cipherS2C,
+        opts.neg.macS2C,
+        hashAlgo,
+      ),
     );
     return { hash, hostBlob };
   } finally {
-    zeroBytes(sharedRaw, shared);
+    zeroBytes(shared);
   }
 }
 

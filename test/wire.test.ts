@@ -6,6 +6,7 @@ import { ByteBuf, Reader, Writer, copyBytes, utf8 } from "../src/bytes.ts";
 import { CHANNEL_WINDOW, channelOpenDirectTcp, fxpInit } from "../src/channels.ts";
 import { Client } from "../src/client.ts";
 import { AesCtrCipher, ctrMac, importAesCtr, importHmac, importHmacSha256 } from "../src/ctr.ts";
+import { SshError } from "../src/errors.ts";
 import { decodeClearPacket, encodeClearPacket, packetPadding } from "../src/frame.ts";
 import { deriveKey, generateX25519, x25519Shared } from "../src/kex.ts";
 import {
@@ -32,7 +33,17 @@ import {
 import { Conn } from "../src/conn.ts";
 import { serveOnce } from "../src/peer.ts";
 import { createShellBridge, execOnSocket, sftpGetOnSocket } from "../src/recipes.ts";
-import { parseFxp, SFTP_CHUNK, SFTP_PIPELINE, SftpClient } from "../src/sftp.ts";
+import {
+  flagsToString,
+  FX,
+  FXF,
+  parseFxp,
+  SFTP_CHUNK,
+  SFTP_PIPELINE,
+  SftpClient,
+  SftpFileStats,
+  stringToFlags,
+} from "../src/sftp.ts";
 import type { TraceEvent } from "../src/trace.ts";
 
 void test("mpint sets the sign bit and strips leading zeros", () => {
@@ -867,7 +878,7 @@ void test("rekey with aes128-ctr succeeds when strict kex is omitted on rekey", 
   assert.equal(new TextDecoder().decode(result.stdout), body);
 });
 
-void test("aes-gcm negotiation succeeds without MAC overlap and rejects directional ciphers", () => {
+void test("aes-gcm negotiation succeeds without MAC overlap and allows directional ciphers", () => {
   const neg = negotiate(
     CLIENT_DEFAULTS,
     proposalsWith(
@@ -883,7 +894,9 @@ void test("aes-gcm negotiation succeeds without MAC overlap and rejects directio
     proposalsWith({ cipherC2S: ["aes128-gcm@openssh.com"], cipherS2C: ["aes256-gcm@openssh.com"] }),
     OPENSSH_99,
   );
-  assert.throws(() => assertWired(directional), /directional ciphers/);
+  assert.doesNotThrow(() => assertWired(directional));
+  assert.equal(directional.cipherC2S, "aes128-gcm@openssh.com");
+  assert.equal(directional.cipherS2C, "aes256-gcm@openssh.com");
 });
 
 void test("key parser and u64 reader reject malformed inputs", async () => {
@@ -1405,7 +1418,11 @@ void test("client handles GLOBAL_REQUEST, CHANNEL_OPEN_FAILURE, and releases bus
       await conn.writeIdent("SSH-2.0-custom-peer");
       const clientIdent = await conn.readIdent();
       const clientKex = await conn.recv();
-      const serverKex = buildKexInit(new Uint8Array(16), PEER_DEFAULTS);
+      // This hand-rolled peer speaks X25519 only, so it must not advertise the ML-KEM hybrid.
+      const serverKex = buildKexInit(new Uint8Array(16), {
+        ...PEER_DEFAULTS,
+        kex: PEER_DEFAULTS.kex.filter((k) => k !== "mlkem768x25519-sha256"),
+      });
       await conn.send(serverKex);
       const init = new Reader(await conn.recv());
       init.u8();
@@ -2096,7 +2113,7 @@ void test("rekey skips redundant hostKey callback by default and calls it with v
   }
 });
 
-void test("SftpClient guards concurrency, coalesces tiny writes, slow-starts tiny reads, and handles zero initial window", async () => {
+void test("SftpClient supports concurrent ops, coalesces tiny writes, slow-starts tiny reads, and handles zero initial window", async () => {
   const toClient: Array<Uint8Array> = [];
   let writePackets = 0;
   let readPackets = 0;
@@ -2182,11 +2199,15 @@ void test("SftpClient guards concurrency, coalesces tiny writes, slow-starts tin
 
   // Slow-start: tiny 4-byte file only sends 2 FXP_READ requests (initial + EOF probe), not 9.
   const stream = await sftp.get("/tiny");
-  // Concurrent op while stream is active must reject.
-  await assert.rejects(sftp.get("/other"), /another sftp operation is active/);
-  const data = await readAll(stream.getReader());
+  // Concurrent op while stream is active succeeds without blocking or rejecting.
+  const other = await sftp.get("/other");
+  const [data, otherData] = await Promise.all([
+    readAll(stream.getReader()),
+    readAll(other.getReader()),
+  ]);
   assert.deepEqual(data, utf8("tiny"));
-  assert.equal(readPackets, 2);
+  assert.deepEqual(otherData, utf8("tiny"));
+  assert.equal(readPackets, 4);
 });
 
 void test("sftpGetOnSocket shuts down before closing stream and skips draining on cancel", async () => {
@@ -2656,4 +2677,183 @@ void test("sftp NAME parsing reads every ATTRS field and refuses impossible coun
     },
   ]);
   assert.throws(() => parseFxp(new Writer().u8(104).u32(5).u32(1_000_000).bytes()), /name count/);
+});
+
+void test("sftp metadata, path, handle I/O, ranges, helpers, extensions, and concurrency", async () => {
+  // stringToFlags / flagsToString / SftpFileStats predicates
+  assert.equal(stringToFlags("r"), FXF.READ);
+  assert.equal(stringToFlags("w"), FXF.WRITE | FXF.CREAT | FXF.TRUNC);
+  assert.equal(stringToFlags("wx"), FXF.WRITE | FXF.CREAT | FXF.TRUNC | FXF.EXCL);
+  assert.equal(stringToFlags("a+"), FXF.READ | FXF.WRITE | FXF.CREAT | FXF.APPEND);
+  assert.equal(stringToFlags("bogus"), null);
+  assert.equal(flagsToString(FXF.READ | FXF.WRITE), "r+");
+  assert.equal(flagsToString(0x99_99), null);
+
+  assert.equal(new SftpFileStats({ permissions: 0o10_0644 }).isFile(), true);
+  assert.equal(new SftpFileStats({ permissions: 0o04_0755 }).isDirectory(), true);
+  assert.equal(new SftpFileStats({ permissions: 0o12_0777 }).isSymbolicLink(), true);
+  assert.equal(new SftpFileStats({ permissions: 0o06_0600 }).isBlockDevice(), true);
+  assert.equal(new SftpFileStats({ permissions: 0o02_0600 }).isCharacterDevice(), true);
+  assert.equal(new SftpFileStats({ permissions: 0o01_0644 }).isFIFO(), true);
+  assert.equal(new SftpFileStats({ permissions: 0o14_0755 }).isSocket(), true);
+
+  const host = await generateEd25519();
+  const { client, server } = createSocketPair();
+  const files = {
+    "/hello.txt": utf8("0123456789abcdef"),
+  } satisfies Record<string, Uint8Array>;
+  const served = serveOnce(server, { username: "ada", password: "analyzer", host, files });
+  const ssh = await Client.connect(client, {
+    username: "ada",
+    password: "analyzer",
+    hostKey: () => true,
+  });
+  try {
+    const sftp = await ssh.sftp();
+    assert.equal(sftp.version, 3);
+    assert.equal(sftp.extensions.get("posix-rename@openssh.com"), "1");
+    assert.equal(sftp.extensions.get("statvfs@openssh.com"), "2");
+
+    // stat, exists, chmod, chown, utimes
+    assert.equal(await sftp.exists("/hello.txt"), true);
+    assert.equal(await sftp.exists("/missing.txt"), false);
+    const st = await sftp.stat("/hello.txt");
+    assert.equal(st.isFile(), true);
+    assert.equal(st.size, 16);
+
+    await sftp.chmod("/hello.txt", "0600");
+    await sftp.chown("/hello.txt", 1000, 1001);
+    await sftp.utimes("/hello.txt", new Date(1_700_000_000_000), 1_700_000_500);
+    const st2 = await sftp.stat("/hello.txt");
+    assert.equal((st2.permissions ?? 0) & 0o777, 0o600);
+    assert.equal(st2.uid, 1000);
+    assert.equal(st2.gid, 1001);
+    assert.equal(st2.atime, 1_700_000_000);
+    assert.equal(st2.mtime, 1_700_000_500);
+
+    // range get, readFile + maxBytes, writeFile, appendFile
+    const sliceStream = await sftp.get("/hello.txt", { start: 4, end: 9 });
+    assert.deepEqual(await readAll(sliceStream.getReader()), utf8("456789"));
+    const emptyRange = await sftp.get("/hello.txt", { start: 10, end: 5 });
+    assert.deepEqual(await readAll(emptyRange.getReader()), new Uint8Array(0));
+    assert.deepEqual(await sftp.readFile("/hello.txt", { start: 2, end: 5 }), utf8("2345"));
+    await assert.rejects(() => sftp.readFile("/hello.txt", { maxBytes: 4 }), /exceeded limit/);
+
+    await sftp.writeFile("/note.txt", "hello", { attrs: { mode: 0o640 } });
+    await sftp.appendFile("/note.txt", " world");
+    assert.deepEqual(await sftp.readFile("/note.txt"), utf8("hello world"));
+    const noteStat = await sftp.stat("/note.txt");
+    assert.equal((noteStat.permissions ?? 0) & 0o777, 0o640);
+
+    // Low-level handle I/O + fstat/fchmod/fchown/futimes + fsync + fstatvfs
+    const handle = await sftp.open("/note.txt", "r+");
+    try {
+      const part = await sftp.read(handle, 6, 5);
+      assert.deepEqual(part, utf8("world"));
+      assert.equal(await sftp.read(handle, 100, 5), null);
+      await sftp.write(handle, utf8("W"), 6);
+      await sftp.fchmod(handle, 0o644);
+      await sftp.fchown(handle, 500, 501);
+      await sftp.futimes(handle, 100, 200);
+      await sftp.fsync(handle);
+      const fst = await sftp.fstat(handle);
+      assert.equal(fst.uid, 500);
+      assert.equal(fst.gid, 501);
+      assert.equal(fst.atime, 100);
+      assert.equal(fst.mtime, 200);
+      const fv = await sftp.fstatvfs(handle);
+      assert.equal(fv.bsize, 4096n);
+      assert.equal(fv.fsid, 0x12_34_56_78_9a_bc_de_f0n);
+    } finally {
+      await sftp.closeHandle(handle);
+    }
+    assert.deepEqual(await sftp.readFile("/note.txt"), utf8("hello World"));
+
+    // Exclusive create fails when file exists
+    await assert.rejects(
+      () => sftp.open("/note.txt", "wx"),
+      (err: unknown) => err instanceof SshError && err.code === FX.FAILURE,
+    );
+
+    // mkdir, rmdir, opendir/readdir, rename, posixRename, unlink
+    await sftp.mkdir("/dir", { attrs: { mode: 0o700 } });
+    const dirStat = await sftp.stat("/dir");
+    assert.equal(dirStat.isDirectory(), true);
+    assert.equal((dirStat.permissions ?? 0) & 0o777, 0o700);
+    await sftp.rmdir("/dir");
+    assert.equal(await sftp.exists("/dir"), false);
+
+    const dh = await sftp.opendir("/");
+    const batch = await sftp.readdir(dh);
+    assert.ok(batch && batch.some((e) => e.filename === "note.txt"));
+    assert.equal(await sftp.readdir(dh), null);
+    await sftp.closeHandle(dh);
+
+    await sftp.rename("/note.txt", "/note2.txt");
+    assert.equal(await sftp.exists("/note.txt"), false);
+    assert.equal(await sftp.exists("/note2.txt"), true);
+
+    // symlink, readlink, lstat, lsetstat, realpath
+    await sftp.symlink("/note2.txt", "/link.txt");
+    assert.equal(await sftp.readlink("/link.txt"), "/note2.txt");
+    const lst = await sftp.lstat("/link.txt");
+    assert.equal(lst.isSymbolicLink(), true);
+    await sftp.lsetstat("/link.txt", { uid: 42, gid: 43 });
+    assert.equal((await sftp.lstat("/link.txt")).uid, 42);
+    assert.equal(await sftp.realpath("/sub/../link.txt"), "/note2.txt");
+    await sftp.unlink("/link.txt");
+    assert.equal(await sftp.exists("/link.txt"), false);
+
+    // OpenSSH extensions: posixRename (overwrites), hardlink, statvfs, expandPath, copyData, limits
+    await sftp.writeFile("/dst.txt", "old");
+    await sftp.posixRename("/note2.txt", "/dst.txt");
+    assert.deepEqual(await sftp.readFile("/dst.txt"), utf8("hello World"));
+
+    await sftp.hardlink("/dst.txt", "/hard.txt");
+    assert.deepEqual(await sftp.readFile("/hard.txt"), utf8("hello World"));
+
+    const sv = await sftp.statvfs("/");
+    assert.equal(sv.namemax, 255n);
+    assert.equal(await sftp.expandPath("~/docs/../file.txt"), "/home/ada/file.txt");
+
+    const srcH = await sftp.open("/dst.txt", "r");
+    const dstH = await sftp.open("/copied.txt", "w");
+    try {
+      await sftp.copyData(srcH, 6, 5, dstH, 0);
+    } finally {
+      await sftp.closeHandle(srcH);
+      await sftp.closeHandle(dstH);
+    }
+    assert.deepEqual(await sftp.readFile("/copied.txt"), utf8("World"));
+
+    const lim = await sftp.limits();
+    assert.equal(lim.maxPacketLength, 262_144n);
+    assert.equal(lim.maxOpenHandles, 1024n);
+
+    // Concurrent multiplexed SFTP operations on one SftpClient
+    const [r1, r2, r3, r4] = await Promise.all([
+      sftp.readFile("/hello.txt"),
+      sftp.stat("/dst.txt"),
+      sftp.list("/"),
+      sftp.readFile("/copied.txt"),
+    ]);
+    assert.deepEqual(r1, utf8("0123456789abcdef"));
+    assert.equal(r2.size, 11);
+    assert.ok(r3.length >= 3);
+    assert.deepEqual(r4, utf8("World"));
+
+    // Input validation guards
+    await assert.rejects(() => sftp.chmod("/hello.txt", "0644xyz"), /invalid file mode/);
+    await assert.rejects(() => sftp.chmod("/hello.txt", -1), /invalid file mode/);
+    await assert.rejects(() => sftp.read(Uint8Array.of(0, 0, 0, 1), 0, -1), /invalid read length/);
+    assert.throws(
+      () => parseFxp(new Writer().u8(105).u32(1).u32(0x80_00_00_00).u32(1_000_000).bytes()),
+      /extended attr count/,
+    );
+
+    await sftp.close();
+  } finally {
+    await ssh.close().catch(() => undefined);
+    await served.catch(() => undefined);
+  }
 });

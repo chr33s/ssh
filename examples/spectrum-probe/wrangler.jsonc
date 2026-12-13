@@ -1,0 +1,15 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "ssh-spectrum-probe",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-04-01",
+  // ML-KEM-768 in Web Crypto: enables the mlkem768x25519-sha256 post-quantum key exchange.
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
+  // Local only: `wrangler dev` serves raw TCP here. In production, point a Spectrum
+  // application (Worker origin) at this Worker instead.
+  "connect": [{ "protocol": "tcp", "port": 8788 }],
+  "durable_objects": { "bindings": [{ "name": "PROBE", "class_name": "Probe" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }],
+  "vars": { "SERVER_KEEPALIVE_MS": "30000" },
+  "observability": { "enabled": true },
+}

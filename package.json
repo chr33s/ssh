@@ -1,7 +1,7 @@
 {
   "name": "@chr33s/ssh",
-  "version": "0.3.0",
-  "description": "Client-only SSH-2 for Cloudflare Workers. WebCrypto and cloudflare:sockets.",
+  "version": "0.4.0",
+  "description": "SSH-2 client and server for Cloudflare Workers. WebCrypto and cloudflare:sockets.",
   "keywords": [
     "cloudflare-workers",
     "sftp",
@@ -46,8 +46,8 @@
     "check": "oxfmt --check && oxlint && npm run typecheck",
     "fix": "oxfmt && oxlint --fix --fix-suggestions",
     "prepublishOnly": "npm run build && npm run check && npm test",
-    "test": "node --experimental-strip-types --test test/wire.test.ts test/property.test.ts test/ssh2-interop.test.ts test/workerd.test.ts",
-    "test:workerd": "node --experimental-strip-types --test test/workerd.test.ts",
+    "test": "node --experimental-strip-types --test test/wire.test.ts test/property.test.ts test/gaps.test.ts test/parity.test.ts test/sftp-serve.test.ts test/review.test.ts test/ssh2-interop.test.ts test/workerd.test.ts test/workerd-tcp.test.ts",
+    "test:workerd": "node --experimental-strip-types --test test/workerd.test.ts test/workerd-tcp.test.ts",
     "test:e2e": "node --experimental-strip-types --test test/e2e-openssh.test.ts",
     "test:e2e:docker": "colima status >/dev/null 2>&1 || colima start; DOCKER_HOST=\"unix://${HOME}/.colima/default/docker.sock\" docker build -t ssh-e2e . && DOCKER_HOST=\"unix://${HOME}/.colima/default/docker.sock\" docker run --rm ssh-e2e",
     "typecheck": "tsc --noEmit && tsc -p test/tsconfig.json --noEmit"

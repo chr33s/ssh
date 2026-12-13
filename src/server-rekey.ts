@@ -1,18 +1,26 @@
 import { Reader, Writer, zeroBytes } from "./bytes.ts";
 import type { Conn } from "./conn.ts";
 import { SshError } from "./errors.ts";
-import {
-  cipherPair,
-  exchangeHash,
-  generateX25519,
-  sharedSecretMpint,
-  x25519Shared,
-} from "./kex.ts";
-import { ed25519PublicBlob, signEd25519 } from "./keys.ts";
+import { cipherPair, exchangeHash, kexHash, serverKexRespond } from "./kex.ts";
+import { ed25519PublicBlob, identityAlgorithms, signWithIdentity } from "./keys.ts";
 import type { Identity } from "./keys.ts";
 import { buildKexInit, disconnectError, MSG, parseKexInit } from "./messages.ts";
-import { assertWired, negotiate, rekeyProposals, wrongKexGuess } from "./negotiate.ts";
+import {
+  assertWired,
+  availableProposals,
+  negotiate,
+  rekeyProposals,
+  wrongKexGuess,
+} from "./negotiate.ts";
 import type { Negotiated, Proposals } from "./negotiate.ts";
+/**
+ * Default budget for packets parked while a server-initiated rekey waits for the client's
+ * KEXINIT. A client may legitimately have a full window in flight on every channel, so this
+ * is far above one window; it only bounds memory against a peer that never answers.
+ */
+export const SERVER_MAX_HELD_BYTES = 16 * 1024 * 1024;
+/** Per-packet bookkeeping charged against the budget, so tiny packets are not free. */
+const HELD_PACKET_OVERHEAD = 64;
 
 /** First exchange hash stays the session id. Rekey must not reset sequence numbers. */
 export type KexState = {
@@ -21,16 +29,39 @@ export type KexState = {
   serverIdent: string;
   sessionId: Uint8Array;
   host: Identity;
+  hostKeys?: ReadonlyArray<Identity>;
   strictKex: boolean;
+  negotiated?: Negotiated;
 };
 
-export async function serverInitialKex(opts: {
+/**
+ * Initial server key exchange. Holds the send lock throughout so nothing else is written
+ * between our KEXINIT and NEWKEYS (RFC 4253 §7.1).
+ */
+export function serverInitialKex(opts: {
   conn: Conn;
   proposals: Proposals;
   clientIdent: string;
   serverIdent: string;
   host: Identity;
+  hostKeys?: ReadonlyArray<Identity>;
 }): Promise<KexState> {
+  return opts.conn.withSendLock(async () =>
+    initialKexLocked({ ...opts, proposals: await availableProposals(opts.proposals) }),
+  );
+}
+
+async function initialKexLocked(opts: {
+  conn: Conn;
+  proposals: Proposals;
+  clientIdent: string;
+  serverIdent: string;
+  host: Identity;
+  hostKeys?: ReadonlyArray<Identity>;
+}): Promise<KexState> {
+  // RFC 4253 §7.1: each side sends KEXINIT without waiting for the peer's.
+  const serverKex = buildKexInit(crypto.getRandomValues(new Uint8Array(16)), opts.proposals);
+  await opts.conn.sendUnlocked(serverKex);
   let skippedBeforeKex = 0;
   let clientKex: Uint8Array;
   while (true) {
@@ -40,11 +71,12 @@ export async function serverInitialKex(opts: {
       skippedBeforeKex += 1;
       continue;
     }
+    if (type === MSG.DISCONNECT) {
+      throw disconnectError(pkt);
+    }
     clientKex = pkt;
     break;
   }
-  const serverKex = buildKexInit(crypto.getRandomValues(new Uint8Array(16)), opts.proposals);
-  await opts.conn.send(serverKex);
   const parsedClientKex = parseKexInit(clientKex);
   const neg = negotiate(parsedClientKex, opts.proposals);
   if (neg.strictKex && skippedBeforeKex > 0) {
@@ -54,13 +86,14 @@ export async function serverInitialKex(opts: {
   if (parsedClientKex.firstKexPacketFollows && wrongKexGuess(parsedClientKex, neg)) {
     await recvInitialKex(opts.conn, neg.strictKex);
   }
+  const chosenHost = pickHostKey(neg.hostKey, opts.hostKeys ?? [opts.host]);
   const hash = await finishServerKex({
     conn: opts.conn,
     clientIdent: opts.clientIdent,
     serverIdent: opts.serverIdent,
     clientKex,
     serverKex,
-    host: opts.host,
+    host: chosenHost,
     neg,
     sessionId: null,
     strictInitial: neg.strictKex,
@@ -72,36 +105,113 @@ export async function serverInitialKex(opts: {
     serverIdent: opts.serverIdent,
     sessionId: hash,
     host: opts.host,
+    hostKeys: opts.hostKeys,
     strictKex: neg.strictKex,
+    negotiated: neg,
   };
 }
 
-export async function serverRekey(
+/**
+ * Answer a client KEXINIT. Holds the send lock from our KEXINIT to NEWKEYS so concurrent
+ * channel writes queue behind the exchange instead of interleaving (RFC 4253 §7.1).
+ * The caller must not already hold `conn.withSendLock`.
+ */
+export function serverRekey(
   conn: Conn,
   state: KexState,
   clientKex: Uint8Array,
-): Promise<void> {
+): Promise<Negotiated> {
+  return conn.withSendLock(() => rekeyLocked(conn, state, clientKex));
+}
+
+/**
+ * Start a key re-exchange from the server side (OpenSSH `RekeyLimit`, ssh2 `rekey()`).
+ * Holds the send lock from our KEXINIT to NEWKEYS. Non-kex packets the client sent before it
+ * saw our KEXINIT are parked and handed back to `conn.recv()` afterwards.
+ * The caller must not already hold `conn.withSendLock`, and must own the receive side.
+ */
+export function serverInitiatedRekey(
+  conn: Conn,
+  state: KexState,
+  maxHeldBytes = SERVER_MAX_HELD_BYTES,
+): Promise<Negotiated> {
+  return conn.withSendLock(async () => {
+    const serverKex = buildKexInit(
+      crypto.getRandomValues(new Uint8Array(16)),
+      rekeyProposals(state.proposals),
+    );
+    await conn.sendUnlocked(serverKex);
+    const held: Array<Uint8Array> = [];
+    let heldBytes = 0;
+    let clientKex: Uint8Array | null = null;
+    while (!clientKex) {
+      const payload = await conn.recv();
+      const type = payload[0];
+      if (type === MSG.KEXINIT) {
+        clientKex = payload;
+      } else if (type === MSG.DISCONNECT) {
+        throw disconnectError(payload, "during rekey");
+      } else if (
+        type !== MSG.IGNORE &&
+        type !== MSG.DEBUG &&
+        type !== MSG.EXT_INFO &&
+        type !== MSG.UNIMPLEMENTED
+      ) {
+        heldBytes += payload.byteLength + HELD_PACKET_OVERHEAD;
+        if (heldBytes > maxHeldBytes) {
+          throw new SshError("ssh: too many queued packets during rekey");
+        }
+        held.push(payload);
+      }
+    }
+    const neg = await rekeyLocked(conn, state, clientKex, serverKex);
+    conn.requeueAll(held);
+    return neg;
+  });
+}
+
+async function rekeyLocked(
+  conn: Conn,
+  state: KexState,
+  clientKex: Uint8Array,
+  alreadySentServerKex?: Uint8Array,
+): Promise<Negotiated> {
   const proposals = rekeyProposals(state.proposals);
-  const serverKex = buildKexInit(crypto.getRandomValues(new Uint8Array(16)), proposals);
-  await conn.send(serverKex);
+  const serverKex =
+    alreadySentServerKex ?? buildKexInit(crypto.getRandomValues(new Uint8Array(16)), proposals);
+  if (!alreadySentServerKex) {
+    await conn.sendUnlocked(serverKex);
+  }
   const parsedClientKex = parseKexInit(clientKex);
   const neg = negotiate(parsedClientKex, proposals);
   assertWired(neg, { strictKex: state.strictKex });
   if (parsedClientKex.firstKexPacketFollows && wrongKexGuess(parsedClientKex, neg)) {
     await skipGuessedKex(conn);
   }
+  const chosenHost = pickHostKey(neg.hostKey, state.hostKeys ?? [state.host]);
   await finishServerKex({
     conn,
     clientIdent: state.clientIdent,
     serverIdent: state.serverIdent,
     clientKex,
     serverKex,
-    host: state.host,
+    host: chosenHost,
     neg,
     sessionId: state.sessionId,
     strictInitial: null,
     sendNewKeysFirst: false,
   });
+  state.negotiated = neg;
+  return neg;
+}
+
+function pickHostKey(algo: string, keys: ReadonlyArray<Identity>): Identity {
+  for (const key of keys) {
+    if (identityAlgorithms(key).includes(algo)) {
+      return key;
+    }
+  }
+  return keys[0];
 }
 
 async function finishServerKex(opts: {
@@ -125,9 +235,11 @@ async function finishServerKex(opts: {
     throw new SshError("ssh: expected KEXDH_INIT");
   }
   const clientPublic = init.strView();
-  const eph = await generateX25519();
-  const sharedRaw = await x25519Shared(eph.privateKey, clientPublic);
-  const shared = sharedSecretMpint(sharedRaw);
+  const { publicRaw: serverPublic, sharedK: shared } = await serverKexRespond(
+    opts.neg.kex,
+    clientPublic,
+  );
+  const hashAlgo = kexHash(opts.neg.kex);
   try {
     const hostBlob = opts.host.publicBlob ?? ed25519PublicBlob(opts.host.publicRaw);
     const hash = await exchangeHash({
@@ -137,20 +249,21 @@ async function finishServerKex(opts: {
       serverKexInit: opts.serverKex,
       hostKey: hostBlob,
       clientPublic,
-      serverPublic: eph.publicRaw,
+      serverPublic,
       sharedMpint: shared,
+      hash: hashAlgo,
     });
-    const signature = await signEd25519(opts.host.privateKey, hash);
-    await opts.conn.send(
-      new Writer(16 + hostBlob.length + eph.publicRaw.length + signature.length)
+    const signature = await signWithIdentity(opts.host, opts.neg.hostKey, hash);
+    await opts.conn.sendUnlocked(
+      new Writer(16 + hostBlob.length + serverPublic.length + signature.length)
         .u8(MSG.KEXDH_REPLY)
         .str(hostBlob)
-        .str(eph.publicRaw)
+        .str(serverPublic)
         .str(signature)
         .bytes(),
     );
     if (opts.sendNewKeysFirst) {
-      await opts.conn.send(Uint8Array.of(MSG.NEWKEYS));
+      await opts.conn.sendUnlocked(Uint8Array.of(MSG.NEWKEYS));
     }
     const nk =
       opts.strictInitial !== null
@@ -160,18 +273,28 @@ async function finishServerKex(opts: {
       throw new SshError("ssh: expected NEWKEYS");
     }
     if (!opts.sendNewKeysFirst) {
-      await opts.conn.send(Uint8Array.of(MSG.NEWKEYS));
+      await opts.conn.sendUnlocked(Uint8Array.of(MSG.NEWKEYS));
     }
     if (opts.strictInitial === true) {
       opts.conn.resetSeq();
     }
     const sessionId = opts.sessionId ?? hash;
     opts.conn.install(
-      await cipherPair("server", shared, hash, sessionId, opts.neg.cipherC2S, opts.neg.macC2S),
+      await cipherPair(
+        "server",
+        shared,
+        hash,
+        sessionId,
+        opts.neg.cipherC2S,
+        opts.neg.macC2S,
+        opts.neg.cipherS2C,
+        opts.neg.macS2C,
+        hashAlgo,
+      ),
     );
     return hash;
   } finally {
-    zeroBytes(sharedRaw, shared);
+    zeroBytes(shared);
   }
 }
 

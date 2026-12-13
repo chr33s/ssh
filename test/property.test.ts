@@ -349,13 +349,16 @@ void test("property: negotiate + assertWired enforce client preference, strict-k
     }
 
     if (wired) {
-      assert.equal(neg.cipherC2S, neg.cipherS2C, "directional ciphers must never pass assertWired");
       assert.equal(neg.compC2S, "none");
       assert.equal(neg.compS2C, "none");
-      if (!isAeadCipher(neg.cipherC2S)) {
+      if (!isAeadCipher(neg.cipherC2S) || !isAeadCipher(neg.cipherS2C)) {
         assert.equal(neg.strictKex, true, "CTR must require strictKex");
-        assert.equal(neg.macC2S, "hmac-sha2-256-etm@openssh.com");
-        assert.equal(neg.macS2C, "hmac-sha2-256-etm@openssh.com");
+      }
+      if (!isAeadCipher(neg.cipherC2S)) {
+        assert.ok(neg.macC2S.startsWith("hmac-sha2-"));
+      }
+      if (!isAeadCipher(neg.cipherS2C)) {
+        assert.ok(neg.macS2C.startsWith("hmac-sha2-"));
       }
     }
   }

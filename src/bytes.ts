@@ -302,6 +302,18 @@ export class Writer {
     return this;
   }
 
+  /** Big-endian uint64 from a non-negative bigint (0 to 2^64 - 1). */
+  u64BigInt(n: bigint): this {
+    if (n < 0n || n > 0xff_ff_ff_ff_ff_ff_ff_ffn) {
+      throw new SshError("ssh: u64 out of range");
+    }
+    this.ensure(8);
+    writeU32(this.buf, this.pos, Number(n >> 32n));
+    writeU32(this.buf, this.pos + 4, Number(n & 0xff_ff_ff_ffn));
+    this.pos += 8;
+    return this;
+  }
+
   bool(value: boolean): this {
     return this.u8(value ? 1 : 0);
   }
@@ -423,6 +435,12 @@ export class Reader {
       throw new SshError("ssh: offset out of range");
     }
     return value;
+  }
+
+  u64BigInt(): bigint {
+    const hi = BigInt(this.u32());
+    const lo = BigInt(this.u32());
+    return (hi << 32n) | lo;
   }
 
   bool(): boolean {

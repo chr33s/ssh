@@ -9,6 +9,11 @@ const MAX_IDENT_LINE = 512;
 const MAX_IDENT_LINES = 1024;
 const DEFAULT_CLOSE_TIMEOUT_MS = 1000;
 
+/** Internal signal that {@link Conn.wake} interrupted an idle {@link Conn.recvOrWake}. */
+const WOKEN = Symbol("woken");
+
+class WokenError extends Error {}
+
 export type CloseOptions = {
   /** Skip waiting for queued writes to flush and abort the writable stream immediately. */
   force?: boolean;
@@ -34,6 +39,13 @@ export class Conn {
   private failed: Error | null = null;
   private lockDepth = 0;
   private ended = false;
+  /** Socket read that outlives an interrupted recv, so no bytes are ever dropped. */
+  private pendingRead: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+  private wakeSignal: Promise<typeof WOKEN> | null = null;
+  private wakeResolve: (() => void) | null = null;
+  private wakePending = false;
+  /** `Date.now()` of the last bytes received from the peer (any packet, during kex too). */
+  lastActivity = Date.now();
   outSeq = 0;
   inSeq = 0;
 
@@ -79,13 +91,65 @@ export class Conn {
 
   private async readChunk(signal?: AbortSignal): Promise<Uint8Array> {
     this.assertHealthy();
-    const { done, value } = await raceAbort(this.reader.read(), signal, () => {
-      void this.close({ force: true });
-    });
+    if (!this.pendingRead) {
+      this.pendingRead = this.reader.read();
+      void this.pendingRead.catch(() => undefined);
+    }
+    const read = this.pendingRead;
+    const result = await raceAbort(
+      this.wakeSignal ? Promise.race([read, this.wakeSignal]) : read,
+      signal,
+      () => {
+        void this.close({ force: true });
+      },
+    );
+    if (result === WOKEN) {
+      // Leave `pendingRead` in flight; the next recv picks it up. Partial frames stay in `buf`.
+      throw new WokenError("woken");
+    }
+    this.pendingRead = null;
+    const { done, value } = result;
     if (done || !value) {
       throw new SshError("ssh: connection closed");
     }
+    this.lastActivity = Date.now();
     return value;
+  }
+
+  /**
+   * Like {@link recv}, but resolves null if {@link wake} is called before a full packet
+   * arrives. Lets a receive loop that owns the socket react to local events (a requested
+   * rekey) without the peer sending anything. No bytes are lost: an in-flight read and any
+   * partial frame are kept for the next call.
+   */
+  async recvOrWake(signal?: AbortSignal): Promise<Uint8Array | null> {
+    if (this.wakePending) {
+      this.wakePending = false;
+      return null;
+    }
+    this.wakeSignal = new Promise((resolve) => {
+      this.wakeResolve = () => resolve(WOKEN);
+    });
+    try {
+      return await this.recv(signal);
+    } catch (error) {
+      if (error instanceof WokenError) {
+        return null;
+      }
+      throw error;
+    } finally {
+      this.wakeSignal = null;
+      this.wakeResolve = null;
+    }
+  }
+
+  /** Interrupt the current (or next) {@link recvOrWake}. */
+  wake(): void {
+    if (this.wakeResolve) {
+      this.wakeResolve();
+    } else {
+      this.wakePending = true;
+    }
   }
 
   private async pull(signal?: AbortSignal): Promise<void> {
@@ -109,9 +173,10 @@ export class Conn {
     }
   }
 
-  /** Read the peer identification, skipping pre-banner lines. Leftover bytes stay buffered. */
-  async readIdent(signal?: AbortSignal): Promise<string> {
+  /** Read the peer identification, collecting optional pre-banner greeting lines. */
+  async readIdent(signal?: AbortSignal, onGreeting?: (greeting: string) => void): Promise<string> {
     let lines = 0;
+    const greetingLines: Array<string> = [];
     while (true) {
       if (this.buf.length === 0) {
         await this.pull(signal);
@@ -131,10 +196,16 @@ export class Conn {
       const line = utf8Decode(all.subarray(0, nl)).replace(/\r$/, "");
       this.buf.consume(nl + 1);
       if (line.startsWith("SSH-2.0-") || line.startsWith("SSH-1.99-")) {
+        if (onGreeting && greetingLines.length > 0) {
+          onGreeting(greetingLines.join("\n"));
+        }
         return line;
       }
       if (line.startsWith("SSH-")) {
         throw new SshError(`ssh: unsupported version ${line}`);
+      }
+      if (onGreeting) {
+        greetingLines.push(line);
       }
       lines += 1;
       if (lines > MAX_IDENT_LINES) {
@@ -350,6 +421,22 @@ export class Conn {
       seq,
       bytes,
     });
+  }
+
+  /**
+   * Tear the transport down now, even if another task holds the send lock (a kex waiting on
+   * the peer). A farewell packet (e.g. DISCONNECT) is attempted only when the lock is free,
+   * and for at most `farewellTimeoutMs`; it is never allowed to delay the close.
+   */
+  async abort(reason: unknown, farewell?: Uint8Array, farewellTimeoutMs = 250): Promise<void> {
+    if (farewell && !this.failed && !this.ended && this.lockDepth === 0) {
+      await waitWithTimeout(
+        this.send(farewell).catch(() => undefined),
+        farewellTimeoutMs,
+      );
+    }
+    this.poison(reason);
+    await this.close({ force: true });
   }
 
   async close(opts?: CloseOptions): Promise<void> {

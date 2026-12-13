@@ -18,6 +18,10 @@ export const MSG = {
   USERAUTH_FAILURE: 51,
   USERAUTH_SUCCESS: 52,
   USERAUTH_BANNER: 53,
+  USERAUTH_PK_OK: 60,
+  USERAUTH_PASSWD_CHANGEREQ: 60,
+  USERAUTH_INFO_REQUEST: 60,
+  USERAUTH_INFO_RESPONSE: 61,
   GLOBAL_REQUEST: 80,
   REQUEST_SUCCESS: 81,
   REQUEST_FAILURE: 82,
@@ -50,6 +54,8 @@ const NAMES = new Map<number, string>([
   [51, "USERAUTH_FAILURE"],
   [52, "USERAUTH_SUCCESS"],
   [53, "USERAUTH_BANNER"],
+  [60, "USERAUTH_METHOD_SPECIFIC_60"],
+  [61, "USERAUTH_INFO_RESPONSE"],
   [80, "GLOBAL_REQUEST"],
   [81, "REQUEST_SUCCESS"],
   [82, "REQUEST_FAILURE"],
@@ -159,4 +165,51 @@ export function authFailure(methods = "password,publickey"): Uint8Array {
 
 export function disconnect(description: string, code = 11): Uint8Array {
   return new Writer().u8(MSG.DISCONNECT).u32(code).str(description).str("").bytes();
+}
+
+export function buildExtInfo(extensions: ReadonlyMap<string, string>): Uint8Array<ArrayBuffer> {
+  const w = new Writer(64).u8(MSG.EXT_INFO).u32(extensions.size);
+  for (const [k, v] of extensions) {
+    w.str(k).str(v);
+  }
+  return w.bytes();
+}
+
+export function parseExtInfo(payload: Uint8Array): Map<string, string> {
+  const r = new Reader(payload);
+  if (r.u8() !== MSG.EXT_INFO) {
+    throw new SshError("ssh: expected EXT_INFO");
+  }
+  const count = r.u32();
+  if (count > r.remaining() / 8) {
+    throw new SshError("ssh: bad ext-info count");
+  }
+  const out = new Map<string, string>();
+  for (let i = 0; i < count; i++) {
+    out.set(r.text(), r.text());
+  }
+  return out;
+}
+
+export function globalRequest(
+  name: string,
+  wantReply: boolean,
+  body?: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const w = new Writer(16 + name.length + (body?.length ?? 0))
+    .u8(MSG.GLOBAL_REQUEST)
+    .str(name)
+    .bool(wantReply);
+  if (body && body.length > 0) {
+    w.raw(body);
+  }
+  return w.bytes();
+}
+
+export function parseHostKeys(r: Reader): Array<Uint8Array<ArrayBuffer>> {
+  const keys: Array<Uint8Array<ArrayBuffer>> = [];
+  while (r.remaining() >= 4) {
+    keys.push(r.str());
+  }
+  return keys;
 }

@@ -17,7 +17,7 @@ import type { SshSocket } from "../src/socket.ts";
 import { createSocketPair } from "../src/memory.ts";
 import { fingerprint, parseOpenSshPrivate } from "../src/keys.ts";
 import type { Identity } from "../src/keys.ts";
-import { CLIENT_DEFAULTS } from "../src/negotiate.ts";
+import { CLIENT_DEFAULTS, proposalsWith } from "../src/negotiate.ts";
 import type { Proposals } from "../src/negotiate.ts";
 import { serveOnce } from "../src/peer.ts";
 import type { PeerExec } from "../src/peer.ts";
@@ -162,15 +162,21 @@ function withSsh2Server(
           if (key instanceof Error || Array.isArray(key)) {
             throw new Error("bad user key");
           }
-          const verified =
-            ctx.username === USER &&
-            ctx.signature !== undefined &&
-            ctx.blob !== undefined &&
-            Buffer.compare(ctx.key.data, key.getPublicSSH()) === 0 &&
-            key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true;
-          if (ctx.signature) {
-            opts.userKey.signed.push(`${ctx.hashAlgo ?? ""}:${verified}`);
+          const matchesKey =
+            ctx.username === USER && Buffer.compare(ctx.key.data, key.getPublicSSH()) === 0;
+          if (!ctx.signature) {
+            if (matchesKey) {
+              ctx.accept();
+            } else {
+              ctx.reject(["publickey"]);
+            }
+            return;
           }
+          const verified =
+            matchesKey &&
+            ctx.blob !== undefined &&
+            key.verify(ctx.blob, ctx.signature, ctx.hashAlgo) === true;
+          opts.userKey.signed.push(`${ctx.hashAlgo ?? ""}:${verified}`);
           if (verified) {
             ctx.accept();
           } else {
@@ -312,7 +318,7 @@ void test("public key auth against an ssh2 server", async () => {
   }
 });
 
-void test("rsa public key auth against an ssh2 server signs rsa-sha2-512", async () => {
+void test("rsa public key auth against an ssh2 server respects EXT_INFO and signs rsa-sha2-512", async () => {
   const pair = ssh2utils.generateKeyPairSync("rsa", { bits: 2048 });
   const identity = await parseOpenSshPrivate(pair.private);
   const signed: Array<string> = [];
@@ -330,8 +336,18 @@ void test("rsa public key auth against an ssh2 server signs rsa-sha2-512", async
     { userKey: { publicKey: pair.public, signed } },
   );
   try {
+    // With ext-info-c (default), ssh2's EXT_INFO advertises rsa-sha2-256 cleanly (missing comma before rsa-sha2-512).
     const result = await ourExec(port, { identity }, "true");
     assert.equal(new TextDecoder().decode(result.stdout), "rsa");
+    assert.deepEqual(signed, ["sha256:true"]);
+
+    // Without ext-info-c, client signs rsa-sha2-512 directly.
+    signed.length = 0;
+    const noExt = proposalsWith({
+      kex: CLIENT_DEFAULTS.kex.filter((k) => k !== "ext-info-c"),
+    });
+    const result2 = await ourExec(port, { identity, proposals: noExt }, "true");
+    assert.equal(new TextDecoder().decode(result2.stdout), "rsa");
     assert.deepEqual(signed, ["sha512:true"]);
   } finally {
     close();
@@ -911,4 +927,209 @@ void test("a pinned RSA host key that does not match is refused before login", a
     close();
   }
   assert.equal(authenticated, false);
+});
+
+void test("sftp v3 operations and extensions interoperate with ssh2 server", async () => {
+  const { STATUS_CODE } = ssh2utils.sftp;
+  const seenOps: Array<string> = [];
+  const attrs = { mode: 0o10_0644, size: 12, uid: 10, gid: 20, atime: 100, mtime: 200 };
+  const linkAttrs = { mode: 0o12_0777, size: 7, uid: 10, gid: 20, atime: 100, mtime: 200 };
+  const { port, close } = await withSsh2Server((conn) => {
+    conn.on("session", (accept) => {
+      accept().on("sftp", (acceptSftp) => {
+        const sftp = acceptSftp();
+        sftp.on("end", () => sftp.end());
+        sftp.on("STAT", (id: number, path: string) => {
+          seenOps.push(`STAT:${path}`);
+          if (path === "/missing") {
+            sftp.status(id, STATUS_CODE.NO_SUCH_FILE);
+            return;
+          }
+          sftp.attrs(id, attrs);
+        });
+        sftp.on("LSTAT", (id: number, path: string) => {
+          seenOps.push(`LSTAT:${path}`);
+          sftp.attrs(id, linkAttrs);
+        });
+        sftp.on("SETSTAT", (id: number, path: string, a) => {
+          seenOps.push(`SETSTAT:${path}:${a.mode}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+        sftp.on("MKDIR", (id: number, path: string) => {
+          seenOps.push(`MKDIR:${path}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+        sftp.on("RMDIR", (id: number, path: string) => {
+          seenOps.push(`RMDIR:${path}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+        sftp.on("REMOVE", (id: number, path: string) => {
+          seenOps.push(`REMOVE:${path}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+        sftp.on("RENAME", (id: number, oldPath: string, newPath: string) => {
+          seenOps.push(`RENAME:${oldPath}->${newPath}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+        sftp.on("REALPATH", (id: number, path: string) => {
+          seenOps.push(`REALPATH:${path}`);
+          sftp.name(id, [{ filename: "/resolved", longname: "/resolved", attrs }]);
+        });
+        sftp.on("SYMLINK", (id: number, linkPath: string, targetPath: string) => {
+          seenOps.push(`SYMLINK:${linkPath}->${targetPath}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+        sftp.on("READLINK", (id: number, path: string) => {
+          seenOps.push(`READLINK:${path}`);
+          sftp.name(id, [{ filename: "/target", longname: "/target", attrs }]);
+        });
+        sftp.on("EXTENDED", (id: number, extName: string) => {
+          seenOps.push(`EXT:${extName}`);
+          sftp.status(id, STATUS_CODE.OK);
+        });
+      });
+    });
+  });
+
+  const socket = await nodeSocket(port);
+  try {
+    const ssh = await Client.connect(socket, {
+      username: USER,
+      password: PASSWORD,
+      hostKey: () => true,
+    });
+    const sftp = await ssh.sftp();
+    const [st, existsMissing, lst] = await Promise.all([
+      sftp.stat("/a"),
+      sftp.exists("/missing"),
+      sftp.lstat("/link"),
+    ]);
+    assert.equal(st.isFile(), true);
+    assert.equal(st.size, 12);
+    assert.equal(existsMissing, false);
+    assert.equal(lst.isSymbolicLink(), true);
+
+    await sftp.chmod("/a", 0o600);
+    await sftp.mkdir("/d");
+    await sftp.rmdir("/d");
+    await sftp.unlink("/a");
+    await sftp.rename("/x", "/y");
+    assert.equal(await sftp.realpath("."), "/resolved");
+    await sftp.symlink("/target", "/link");
+    assert.equal(await sftp.readlink("/link"), "/target");
+    await sftp.posixRename("/x", "/y");
+    await sftp.hardlink("/x", "/z");
+
+    await sftp.close();
+    await ssh.close();
+  } finally {
+    close();
+  }
+
+  assert.ok(seenOps.includes("STAT:/a"));
+  assert.ok(seenOps.includes("STAT:/missing"));
+  assert.ok(seenOps.includes("LSTAT:/link"));
+  assert.ok(seenOps.includes(`SETSTAT:/a:${0o600}`));
+  assert.ok(seenOps.includes("MKDIR:/d"));
+  assert.ok(seenOps.includes("RMDIR:/d"));
+  assert.ok(seenOps.includes("REMOVE:/a"));
+  assert.ok(seenOps.includes("RENAME:/x->/y"));
+  assert.ok(seenOps.includes("REALPATH:."));
+  assert.ok(seenOps.includes("SYMLINK:/link->/target"));
+  assert.ok(seenOps.includes("READLINK:/link"));
+  assert.ok(seenOps.includes("EXT:posix-rename@openssh.com"));
+  assert.ok(seenOps.includes("EXT:hardlink@openssh.com"));
+});
+
+void test("ecdh-sha2-nistp256, ecdsa host/user keys, keyboard-interactive, env, and forwardIn interoperate with ssh2", async () => {
+  const hostEc = ssh2utils.generateKeyPairSync("ecdsa", { bits: 256 });
+  const userEc = ssh2utils.generateKeyPairSync("ecdsa", { bits: 256 });
+  const userIdentity = await parseOpenSshPrivate(userEc.private);
+  const seenEnv: Array<string> = [];
+  let seenForwarded = "";
+
+  const { port, close } = await withSsh2Server(
+    (conn) => {
+      conn.on("request", (accept, _reject, name, info) => {
+        if (name === "tcpip-forward" && "bindPort" in info) {
+          accept?.(9999);
+          conn.forwardOut(info.bindAddr, 9999, "10.0.0.1", 54_321, (err, ch) => {
+            if (err || !ch) {
+              return;
+            }
+            ch.on("data", (d: Buffer) => {
+              seenForwarded += d.toString();
+            });
+            ch.write("ping-from-server");
+            ch.end();
+          });
+        }
+      });
+      conn.on("session", (accept) => {
+        const sess = accept();
+        sess.on("env", (acceptEnv, _reject, info) => {
+          seenEnv.push(`${info.key}=${info.val}`);
+          acceptEnv?.();
+        });
+        sess.on("exec", (acceptExec, _reject, info) => {
+          const ch = acceptExec();
+          ch.write(`ec:${info.command}`);
+          ch.exit(0);
+          ch.end();
+        });
+      });
+    },
+    {
+      hostKey: hostEc.private,
+      algorithms: {
+        kex: ["ecdh-sha2-nistp256"],
+        serverHostKey: ["ecdsa-sha2-nistp256"],
+      },
+      userKey: { publicKey: userEc.public, signed: [] },
+    },
+  );
+
+  const socket = await nodeSocket(port);
+  try {
+    const ssh = await Client.connect(socket, {
+      username: USER,
+      identity: userIdentity,
+      publicKeyPrecheck: true,
+      hostKey: (info) => info.algo === "ecdsa-sha2-nistp256",
+    });
+    const res = await ssh.exec("check", { env: { FOO: "bar" } });
+    assert.equal(new TextDecoder().decode(res.stdout), "ec:check");
+    assert.deepEqual(seenEnv, ["FOO=bar"]);
+
+    let receivedFromServer = "";
+    const fwdDone = new Promise<void>((resolve) => {
+      void ssh
+        .forwardIn("127.0.0.1", 0, (_info, stream) => {
+          void (async () => {
+            const r = stream.readable.getReader();
+            const w = stream.writable.getWriter();
+            await w.write(utf8("pong-from-client"));
+            await w.close();
+            while (true) {
+              const { done, value } = await r.read();
+              if (done) {
+                break;
+              }
+              receivedFromServer += new TextDecoder().decode(value);
+            }
+            await stream.close();
+            resolve();
+          })();
+        })
+        .then((handle) => {
+          assert.equal(handle.port, 9999);
+        });
+    });
+    await fwdDone;
+    assert.equal(receivedFromServer, "ping-from-server");
+    await ssh.close();
+  } finally {
+    close();
+  }
+  assert.equal(seenForwarded, "pong-from-client");
 });

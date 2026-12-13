@@ -1,4 +1,5 @@
 import { SshError } from "./errors.ts";
+import { MLKEM768_X25519, mlKemAvailable } from "./kex.ts";
 
 export type Proposals = {
   kex: Array<string>;
@@ -14,8 +15,10 @@ export type Proposals = {
 /** Pseudo-algorithms. They are signals, not key exchanges. */
 export const STRICT_CLIENT = "kex-strict-c-v00@openssh.com";
 export const STRICT_SERVER = "kex-strict-s-v00@openssh.com";
+export const EXT_INFO_CLIENT = "ext-info-c";
+export const EXT_INFO_SERVER = "ext-info-s";
 
-const STRICT = new Set([STRICT_CLIENT, STRICT_SERVER]);
+const PSEUDO_KEX = new Set([STRICT_CLIENT, STRICT_SERVER, EXT_INFO_CLIENT, EXT_INFO_SERVER]);
 
 /** HMACs wired with aes*-ctr, EtM first. Plain hmac-sha2 is encrypt-and-MAC (RFC 4253 §6.4). */
 const CTR_MACS = [
@@ -31,8 +34,22 @@ const CTR_MACS = [
  * negotiation exists only because KEXINIT requires a non-empty overlap.
  */
 export const WIRED = {
-  kex: new Set(["curve25519-sha256", "curve25519-sha256@libssh.org"]),
-  hostKey: new Set(["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"]),
+  kex: new Set([
+    MLKEM768_X25519,
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
+  ]),
+  hostKey: new Set([
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+  ]),
   cipher: new Set(["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"]),
   mac: new Set(CTR_MACS),
   compression: new Set(["none"]),
@@ -44,8 +61,24 @@ export const WIRED = {
  * RFC 8439 AEAD, and Workers WebCrypto does not expose raw ChaCha20.
  */
 export const CLIENT_DEFAULTS: Proposals = {
-  kex: ["curve25519-sha256", "curve25519-sha256@libssh.org", STRICT_CLIENT],
-  hostKey: ["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"],
+  kex: [
+    MLKEM768_X25519,
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
+    EXT_INFO_CLIENT,
+    STRICT_CLIENT,
+  ],
+  hostKey: [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+  ],
   cipherC2S: ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"],
   cipherS2C: ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"],
   macC2S: CTR_MACS,
@@ -56,7 +89,15 @@ export const CLIENT_DEFAULTS: Proposals = {
 
 /** Loopback peer. A real OpenSSH 9.x list lives in OPENSSH_99 for the lab. */
 export const PEER_DEFAULTS: Proposals = {
-  kex: ["curve25519-sha256", "curve25519-sha256@libssh.org", STRICT_SERVER],
+  kex: [
+    MLKEM768_X25519,
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
+    STRICT_SERVER,
+  ],
   hostKey: ["ssh-ed25519"],
   cipherC2S: ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"],
   cipherS2C: ["aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"],
@@ -121,11 +162,12 @@ export type Negotiated = {
   compC2S: string;
   compS2C: string;
   strictKex: boolean;
+  extInfoClient?: boolean;
 };
 
 function pick(client: ReadonlyArray<string>, server: ReadonlyArray<string>, label: string): string {
   for (const name of client) {
-    if (STRICT.has(name)) {
+    if (PSEUDO_KEX.has(name)) {
       continue;
     }
     if (server.includes(name)) {
@@ -141,7 +183,7 @@ export function isAeadCipher(name: string): boolean {
 
 function pickOptional(client: ReadonlyArray<string>, server: ReadonlyArray<string>): string {
   for (const name of client) {
-    if (STRICT.has(name)) {
+    if (PSEUDO_KEX.has(name)) {
       continue;
     }
     if (server.includes(name)) {
@@ -168,6 +210,7 @@ export function negotiate(client: Proposals, server: Proposals): Negotiated {
     compC2S: pick(client.compC2S, server.compC2S, "compression client-to-server"),
     compS2C: pick(client.compS2C, server.compS2C, "compression server-to-client"),
     strictKex: client.kex.includes(STRICT_CLIENT) && server.kex.includes(STRICT_SERVER),
+    extInfoClient: client.kex.includes(EXT_INFO_CLIENT),
   };
 }
 
@@ -181,14 +224,15 @@ export function assertWired(neg: Negotiated, opts?: { strictKex?: boolean }): vo
   if (!WIRED.cipher.has(neg.cipherC2S) || !WIRED.cipher.has(neg.cipherS2C)) {
     throw new SshError(`ssh: cipher not wired: ${neg.cipherC2S} / ${neg.cipherS2C}`);
   }
-  if (neg.cipherC2S !== neg.cipherS2C) {
-    throw new SshError("ssh: directional ciphers are not wired");
+  const ctrC2S = neg.cipherC2S.endsWith("-ctr");
+  const ctrS2C = neg.cipherS2C.endsWith("-ctr");
+  if (ctrC2S && !WIRED.mac.has(neg.macC2S)) {
+    throw new SshError(`ssh: mac not wired with aes-ctr: ${neg.macC2S}`);
   }
-  const ctr = neg.cipherC2S.endsWith("-ctr") || neg.cipherS2C.endsWith("-ctr");
-  if (ctr) {
-    if (!WIRED.mac.has(neg.macC2S) || neg.macC2S !== neg.macS2C) {
-      throw new SshError(`ssh: mac not wired with aes-ctr: ${neg.macC2S} / ${neg.macS2C}`);
-    }
+  if (ctrS2C && !WIRED.mac.has(neg.macS2C)) {
+    throw new SshError(`ssh: mac not wired with aes-ctr: ${neg.macS2C}`);
+  }
+  if (ctrC2S || ctrS2C) {
     const strict = opts?.strictKex ?? neg.strictKex;
     if (!strict) {
       throw new SshError("ssh: aes-ctr requires strict kex");
@@ -199,11 +243,11 @@ export function assertWired(neg: Negotiated, opts?: { strictKex?: boolean }): vo
   }
 }
 
-/** Strip initial-only strict-kex pseudo-algorithms before rekeying. */
+/** Strip initial-only strict-kex and ext-info pseudo-algorithms before rekeying. */
 export function rekeyProposals(proposals: Proposals): Proposals {
   return {
     ...proposals,
-    kex: proposals.kex.filter((name) => !STRICT.has(name)),
+    kex: proposals.kex.filter((name) => !PSEUDO_KEX.has(name)),
   };
 }
 
@@ -212,7 +256,7 @@ export function isWiredCipher(name: string): boolean {
 }
 
 export function wrongKexGuess(peer: Proposals, neg: Negotiated): boolean {
-  const firstKex = peer.kex.find((name) => !STRICT.has(name));
+  const firstKex = peer.kex.find((name) => !PSEUDO_KEX.has(name));
   return firstKex !== neg.kex || peer.hostKey[0] !== neg.hostKey;
 }
 
@@ -221,4 +265,15 @@ export function proposalsWith(
   base: Proposals = CLIENT_DEFAULTS,
 ): Proposals {
   return { ...base, ...patch };
+}
+
+/**
+ * Drop algorithms this runtime cannot run. `mlkem768x25519-sha256` stays only when Web Crypto
+ * has ML-KEM-768 (Workers: the `webcrypto_modern_algorithms` compatibility flag).
+ */
+export async function availableProposals(proposals: Proposals): Promise<Proposals> {
+  if (!proposals.kex.includes(MLKEM768_X25519) || (await mlKemAvailable())) {
+    return proposals;
+  }
+  return { ...proposals, kex: proposals.kex.filter((k) => k !== MLKEM768_X25519) };
 }
